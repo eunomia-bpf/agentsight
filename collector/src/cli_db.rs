@@ -164,6 +164,8 @@ impl SessionSummary {
             file_access.events += 1;
             let action = row.action.as_deref().unwrap_or("observed").to_string();
             *file_access.actions.entry(action).or_default() += 1;
+            let outcome = row.status.as_deref().unwrap_or("observed").to_string();
+            *file_access.outcomes.entry(outcome).or_default() += 1;
             if let Some(delta) = after_start(s.start_timestamp_ms, row.timestamp_ms) {
                 file_access.first_after_ms = Some(
                     file_access
@@ -259,11 +261,17 @@ fn token_summary_tuples(rows: &[TokenSummary]) -> Vec<(String, i64, i64, i64, i6
 }
 
 fn file_directory(path: &str) -> String {
-    std::path::Path::new(path)
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(|parent| parent.to_string_lossy().to_string())
-        .unwrap_or_else(|| ".".to_string())
+    match path.rfind(['/', '\\']) {
+        Some(0) => path[..1].to_string(),
+        Some(pos) => {
+            if path.as_bytes().get(pos - 1) == Some(&b':') {
+                path[..=pos].to_string()
+            } else {
+                path[..pos].to_string()
+            }
+        }
+        None => ".".to_string(),
+    }
 }
 
 pub(crate) fn run_db_summary(
@@ -560,5 +568,43 @@ mod tests {
             vec![("claude-opus-4-6".to_string(), 3, 11, 26, 1)]
         );
         assert_eq!(summary.tool_calls.get("Bash"), Some(&1));
+    }
+
+    #[test]
+    fn sqlite_summary_tracks_file_actions_outcomes_and_windows_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("file-outcomes.db");
+        let store = SqliteStore::open(&db).unwrap();
+        for (id, action, target, status) in [
+            ("f1", "create", r"C:\Users\dev\repo\a.txt", "success"),
+            ("f2", "delete", r"C:\Users\dev\repo\locked.txt", "failure"),
+            ("f3", "write", r"C:\top.txt", "unknown"),
+            ("f4", "read", r"C:\Users\dev\repo\readme.md", "success"),
+        ] {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO audit_events (
+                        id, timestamp_ms, audit_type, pid, comm, action, target, status, details_json
+                     ) VALUES (?1, 1000, 'file', 42, 'codex.exe', ?2, ?3, ?4, '{}')",
+                    [id, action, target, status],
+                )
+                .unwrap();
+        }
+
+        let summary = sqlite_summary(&db);
+        assert_eq!(summary.file_access.events, 4);
+        assert_eq!(summary.file_access.actions.get("create"), Some(&1));
+        assert_eq!(summary.file_access.actions.get("delete"), Some(&1));
+        assert_eq!(summary.file_access.actions.get("write"), Some(&1));
+        assert_eq!(summary.file_access.actions.get("read"), Some(&1));
+        assert_eq!(summary.file_access.outcomes.get("success"), Some(&2));
+        assert_eq!(summary.file_access.outcomes.get("failure"), Some(&1));
+        assert_eq!(summary.file_access.outcomes.get("unknown"), Some(&1));
+        assert_eq!(
+            file_directory(r"C:\Users\dev\repo\a.txt"),
+            r"C:\Users\dev\repo"
+        );
+        assert_eq!(file_directory(r"C:\top.txt"), r"C:\");
     }
 }
