@@ -47,7 +47,7 @@ mod tracker;
 
 pub const DEFAULT_ETW_QUEUE_CAPACITY: usize = 8_192;
 pub const DEFAULT_ETW_NETWORK_QUEUE_CAPACITY: usize = 8_192;
-pub const DEFAULT_ETW_FILE_QUEUE_CAPACITY: usize = 16_384;
+pub const DEFAULT_ETW_FILE_QUEUE_CAPACITY: usize = 32_768;
 const MAX_PENDING_ETW_EVENTS: usize = 4_096;
 const MAX_PENDING_NETWORK_EVENTS: usize = 2_048;
 const MAX_PENDING_FILE_EVENTS: usize = 2_048;

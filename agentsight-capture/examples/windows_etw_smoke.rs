@@ -6,6 +6,7 @@ mod windows {
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
@@ -288,21 +289,22 @@ mod windows {
             .map(|err| format!("{err:?}"));
         println!("SMOKE target_file_collision={collision_err:?}");
 
-        // Intentional delete failure on a read-only file, then restore & clean up.
+        // Intentional delete failure while holding an exclusive (share_mode = 0)
+        // open handle, which fails with sharing violation even when elevated.
         let locked_path = dir.join("locked.txt");
         fs::write(&locked_path, b"locked")?;
-        let mut perms = fs::metadata(&locked_path)?.permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&locked_path, perms)?;
+        let lock_handle = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&locked_path)?;
         let delete_err = fs::remove_file(&locked_path)
             .err()
             .map(|err| format!("{err:?}"));
         println!("SMOKE target_file_delete_locked={delete_err:?}");
-        let mut writable = fs::metadata(&locked_path)?.permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        writable.set_readonly(false);
-        fs::set_permissions(&locked_path, writable)?;
-        fs::remove_file(&locked_path)?;
+        drop(lock_handle);
+        if locked_path.exists() {
+            fs::remove_file(&locked_path)?;
+        }
 
         let renamed_path = dir.join("renamed.txt");
         fs::rename(&created_path, &renamed_path)?;
