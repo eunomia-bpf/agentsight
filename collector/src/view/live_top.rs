@@ -544,20 +544,22 @@ impl LiveView {
         }
 
         let mut sections = top_sections(session_snapshot, rows.len().max(10), &options.view);
-        if let Some(network_section) = capture
+        if let Some(captured_sections) = capture
             .filter(|capture| capture.stale_root_pid(sample).is_none())
             .map(|capture| top_sections(&capture.snapshot, rows.len().max(10), &options.view))
-            .into_iter()
-            .flatten()
-            .find(|(title, _, items)| *title == "Network" && !items.is_empty())
         {
-            if let Some(position) = sections
-                .iter()
-                .position(|(title, _, _)| *title == "Network")
-            {
-                sections[position] = network_section;
-            } else {
-                sections.push(network_section);
+            for section in captured_sections {
+                if section.2.is_empty() || !matches!(section.0, "Files" | "Network") {
+                    continue;
+                }
+                if let Some(position) = sections
+                    .iter()
+                    .position(|(title, _, _)| *title == section.0)
+                {
+                    sections[position] = section;
+                } else {
+                    sections.push(section);
+                }
             }
         }
         if !sections
@@ -578,7 +580,20 @@ impl LiveView {
                 sections.insert(0, ("Processes", "tree", proc_counts));
             }
         }
-        let failures = recent_failures(session_snapshot, 5);
+        let mut failures = recent_failures(session_snapshot, 5);
+        if let Some(captured_failures) = capture
+            .filter(|capture| capture.stale_root_pid(sample).is_none())
+            .map(|capture| recent_failures(&capture.snapshot, 5))
+        {
+            for failure in captured_failures {
+                if !failures.contains(&failure) {
+                    failures.push(failure);
+                }
+                if failures.len() >= 5 {
+                    break;
+                }
+            }
+        }
 
         AgentTopOutput {
             mode: "live sessions",
@@ -669,6 +684,7 @@ fn apply_live_capture(
                 counters.process_execs += pid_counters.process_execs;
                 counters.process_exit_failure += pid_counters.process_exit_failure;
                 counters.file_events += pid_counters.file_events;
+                counters.file_failures += pid_counters.file_failures;
                 counters.network_events += pid_counters.network_events;
                 attributed.insert(pid);
             }
@@ -677,13 +693,14 @@ fn apply_live_capture(
             && counters.process_exits == 0
             && counters.process_exit_failure == 0
             && counters.file_events == 0
+            && counters.file_failures == 0
             && counters.network_events == 0
         {
             continue;
         }
         row.execs += counters.process_execs;
         row.exits += counters.process_exits;
-        row.failures += counters.process_exit_failure;
+        row.failures += counters.process_exit_failure + counters.file_failures;
         row.files += counters.file_events;
         row.network += counters.network_events;
         row.add_trace(capture.trace_token);
@@ -697,6 +714,7 @@ fn apply_live_capture(
                     || counters.process_exits > 0
                     || counters.process_exit_failure > 0
                     || counters.file_events > 0
+                    || counters.file_failures > 0
                     || counters.network_events > 0)
         })
         .count();
@@ -805,6 +823,9 @@ fn observe_audit_counters(counters: &mut AuditCounters, row: &AuditEventRow) {
         }
         "file" => {
             counters.file_events += 1;
+            if row.status.as_deref() == Some("failure") {
+                counters.file_failures += 1;
+            }
             if let Some(target) = &row.target {
                 counters.unique_files.insert(target.clone());
             }
@@ -1767,6 +1788,111 @@ mod tests {
                 .sections
                 .iter()
                 .find(|(title, _, _)| *title == "Network")
+                .is_none_or(|(_, _, items)| items.is_empty())
+        );
+    }
+
+    #[test]
+    fn windows_etw_file_events_populate_row_section_failures_and_respect_stale_root_pid() {
+        let root_pid = 42;
+        let child_pid = 100;
+        let snapshot = Snapshot {
+            audit_events: vec![
+                crate::model::AuditEventRow {
+                    id: "file-create".to_string(),
+                    timestamp_ms: 2,
+                    audit_type: "file".to_string(),
+                    pid: Some(child_pid),
+                    comm: Some("codex.exe".to_string()),
+                    subject: Some("codex.exe".to_string()),
+                    action: Some("create".to_string()),
+                    target: Some(r"C:\repo\a.txt".to_string()),
+                    status: Some("success".to_string()),
+                    summary: Some(r"file create C:\repo\a.txt (success)".to_string()),
+                    details: json!({
+                        "capture_root_pid": root_pid,
+                        "process_instance_id": 2
+                    }),
+                    view_source: "view".to_string(),
+                    confidence: Some(0.75),
+                },
+                crate::model::AuditEventRow {
+                    id: "file-fail".to_string(),
+                    timestamp_ms: 3,
+                    audit_type: "file".to_string(),
+                    pid: Some(child_pid),
+                    comm: Some("codex.exe".to_string()),
+                    subject: Some("codex.exe".to_string()),
+                    action: Some("delete".to_string()),
+                    target: Some(r"C:\repo\locked.txt".to_string()),
+                    status: Some("failure".to_string()),
+                    summary: Some(r"file delete C:\repo\locked.txt (failure: 0xC0000121)".to_string()),
+                    details: json!({
+                        "capture_root_pid": root_pid,
+                        "process_instance_id": 2
+                    }),
+                    view_source: "view".to_string(),
+                    confidence: Some(0.75),
+                },
+            ],
+            ..Snapshot::empty("capture")
+        };
+        let capture =
+            LiveCaptureSnapshot::with_backend(snapshot.clone(), 0, "Windows ETW", "etw")
+                .with_root_identity(Some(root_pid), Some(10))
+                .with_root_evidence(Some("codex.exe".to_string()), false);
+        let sample = LiveSample {
+            procs: BTreeMap::from([(
+                root_pid,
+                ProcInfo {
+                    pid: root_pid,
+                    comm: "codex.exe".to_string(),
+                    starttime_ticks: 10,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let options = TopOptions {
+            pid: Some(root_pid),
+            comm: None,
+            sort: "cpu".to_string(),
+            view: "files".to_string(),
+        };
+
+        let mut live_view = LiveView::default();
+        let top = live_view.build_top(&sample, Some(&capture), &Snapshot::empty("local"), &options);
+        assert_eq!(top.rows[0].files, 2);
+        assert_eq!(top.rows[0].failures, 1);
+        assert_eq!(
+            top.failures,
+            vec![r"file delete C:\repo\locked.txt (failure: 0xC0000121)".to_string()]
+        );
+        let file_section = top
+            .sections
+            .iter()
+            .find(|(title, _, _)| *title == "Files")
+            .unwrap();
+        assert_eq!(file_section.2.len(), 2);
+
+        let stale_capture =
+            LiveCaptureSnapshot::with_backend(snapshot, 0, "Windows ETW", "etw")
+                .with_root_identity(Some(root_pid), Some(99))
+                .with_root_evidence(Some("old.exe".to_string()), false);
+        let stale_top = live_view.build_top(
+            &sample,
+            Some(&stale_capture),
+            &Snapshot::empty("local"),
+            &options,
+        );
+        assert_eq!(stale_top.rows[0].files, 0);
+        assert_eq!(stale_top.rows[0].failures, 0);
+        assert!(stale_top.failures.is_empty());
+        assert!(
+            stale_top
+                .sections
+                .iter()
+                .find(|(title, _, _)| *title == "Files")
                 .is_none_or(|(_, _, items)| items.is_empty())
         );
     }
