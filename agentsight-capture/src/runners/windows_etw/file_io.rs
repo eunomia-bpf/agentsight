@@ -822,6 +822,19 @@ struct PendingIrpTable {
     evicted: u64,
 }
 
+fn is_path_enrichment_of(existing: &PendingFileIrp, incoming: &PendingFileIrp) -> bool {
+    matches!(
+        incoming.opcode,
+        fileio_opcode::DELETE_PATH | fileio_opcode::RENAME_PATH | fileio_opcode::SET_LINK_PATH
+    ) && matches!(
+        existing.opcode,
+        fileio_opcode::SET_INFO | fileio_opcode::DELETE | fileio_opcode::RENAME
+    ) && existing.irp_ptr == incoming.irp_ptr
+        && existing.pid == incoming.pid
+        && existing.file_object == incoming.file_object
+        && existing.op_kind == incoming.op_kind
+}
+
 impl PendingIrpTable {
     fn new(capacity: usize) -> Self {
         Self {
@@ -835,6 +848,20 @@ impl PendingIrpTable {
     fn insert_and_collect_evicted(&mut self, irp: PendingFileIrp) -> Vec<PendingFileIrp> {
         let mut orphaned = Vec::new();
         let irp_ptr = irp.irp_ptr;
+        if let Some(existing) = self.entries.get_mut(&irp_ptr)
+            && is_path_enrichment_of(existing, &irp)
+        {
+            existing.opcode = irp.opcode;
+            existing.event_id = irp.event_id;
+            existing.header_flags = irp.header_flags;
+            if existing.path.is_none() {
+                existing.path = irp.path;
+            }
+            if irp.target_path.is_some() {
+                existing.target_path = irp.target_path;
+            }
+            return orphaned;
+        }
         if let Some(previous) = self.entries.insert(irp_ptr, irp) {
             self.evicted = self.evicted.saturating_add(1);
             orphaned.push(previous);
@@ -2066,5 +2093,190 @@ pub(super) mod tests {
             }
         }
         assert_eq!(correlator.stats().writes_throttled, 1);
+    }
+
+    #[test]
+    fn merges_windows_legacy_and_path_operation_twins_on_same_irp() {
+        let mut correlator = FileIoCorrelator::with_mapper(NtDevicePathMapper::from_pairs(vec![(
+            r"\Device\HarddiskVolume3".to_string(),
+            "C:".to_string(),
+        )]));
+        correlator.observe_name_or_close(&FileIoRecord::Name {
+            opcode: fileio_opcode::NAME,
+            file_object: 0x5000,
+            file_name: r"\Device\HarddiskVolume3\repo\created.txt".to_string(),
+        });
+
+        // 1. Legacy RENAME (71) followed by RENAME_PATH (80) sharing the same IRP.
+        assert!(
+            correlator
+                .observe_request(
+                    1,
+                    1_000,
+                    200,
+                    Some("app.exe".into()),
+                    2,
+                    fileio_opcode::RENAME,
+                    3,
+                    0,
+                    0,
+                    FileIoRecord::Info {
+                        opcode: fileio_opcode::RENAME,
+                        irp_ptr: 0xABCD,
+                        file_object: 0x5000,
+                        file_key: 0x9000,
+                        extra_info: 0,
+                        ttid: Some(1),
+                        info_class: FILE_INFO_RENAME,
+                        file_name: None,
+                    },
+                )
+                .is_empty()
+        );
+        assert!(
+            correlator
+                .observe_request(
+                    2,
+                    1_001,
+                    200,
+                    Some("app.exe".into()),
+                    2,
+                    fileio_opcode::RENAME_PATH,
+                    3,
+                    0,
+                    0,
+                    FileIoRecord::Info {
+                        opcode: fileio_opcode::RENAME_PATH,
+                        irp_ptr: 0xABCD,
+                        file_object: 0x5000,
+                        file_key: 0x9000,
+                        extra_info: 0,
+                        ttid: Some(1),
+                        info_class: FILE_INFO_RENAME,
+                        file_name: Some(r"\Device\HarddiskVolume3\repo\renamed.txt".to_string()),
+                    },
+                )
+                .is_empty()
+        );
+        assert_eq!(correlator.stats().pending_irp_evicted, 0);
+        let renamed = correlator.observe_op_end(0xABCD, 0, 0, false);
+        assert_eq!(renamed.len(), 1);
+        assert_eq!(renamed[0].event_name(), "FILE_RENAME");
+        assert_eq!(renamed[0].outcome, FileIoOutcome::Success);
+        assert_eq!(renamed[0].path.as_deref(), Some(r"C:\repo\created.txt"));
+        assert_eq!(
+            renamed[0].target_path.as_deref(),
+            Some(r"C:\repo\renamed.txt")
+        );
+
+        // 2. Legacy DELETE (70) followed by DELETE_PATH (79) sharing the same IRP.
+        assert!(
+            correlator
+                .observe_request(
+                    3,
+                    1_010,
+                    200,
+                    Some("app.exe".into()),
+                    2,
+                    fileio_opcode::DELETE,
+                    3,
+                    0,
+                    0,
+                    FileIoRecord::Info {
+                        opcode: fileio_opcode::DELETE,
+                        irp_ptr: 0xABCD,
+                        file_object: 0x5000,
+                        file_key: 0x9000,
+                        extra_info: 0,
+                        ttid: Some(1),
+                        info_class: FILE_INFO_DISPOSITION_EX,
+                        file_name: None,
+                    },
+                )
+                .is_empty()
+        );
+        assert!(
+            correlator
+                .observe_request(
+                    4,
+                    1_011,
+                    200,
+                    Some("app.exe".into()),
+                    2,
+                    fileio_opcode::DELETE_PATH,
+                    3,
+                    0,
+                    0,
+                    FileIoRecord::Info {
+                        opcode: fileio_opcode::DELETE_PATH,
+                        irp_ptr: 0xABCD,
+                        file_object: 0x5000,
+                        file_key: 0x9000,
+                        extra_info: 0,
+                        ttid: Some(1),
+                        info_class: FILE_INFO_DISPOSITION_EX,
+                        file_name: Some(r"\Device\HarddiskVolume3\repo\renamed.txt".to_string()),
+                    },
+                )
+                .is_empty()
+        );
+        assert_eq!(correlator.stats().pending_irp_evicted, 0);
+        let deleted = correlator.observe_op_end(0xABCD, 0, 0, false);
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].event_name(), "FILE_DELETE");
+        assert_eq!(deleted[0].outcome, FileIoOutcome::Success);
+        assert_eq!(deleted[0].path.as_deref(), Some(r"C:\repo\renamed.txt"));
+
+        // 3. Unrelated op_kind reusing the same IrpPtr still evicts prior IRP as Unknown.
+        assert!(
+            correlator
+                .observe_request(
+                    5,
+                    1_020,
+                    200,
+                    Some("app.exe".into()),
+                    2,
+                    fileio_opcode::DELETE_PATH,
+                    3,
+                    0,
+                    0,
+                    FileIoRecord::Info {
+                        opcode: fileio_opcode::DELETE_PATH,
+                        irp_ptr: 0xEF01,
+                        file_object: 0x5000,
+                        file_key: 0x9000,
+                        extra_info: 0,
+                        ttid: Some(1),
+                        info_class: FILE_INFO_DISPOSITION_EX,
+                        file_name: Some(r"\Device\HarddiskVolume3\repo\renamed.txt".to_string()),
+                    },
+                )
+                .is_empty()
+        );
+        let evicted = correlator.observe_request(
+            6,
+            1_025,
+            200,
+            Some("app.exe".into()),
+            2,
+            fileio_opcode::WRITE,
+            3,
+            0,
+            0,
+            FileIoRecord::ReadWrite {
+                is_write: true,
+                offset: 0,
+                irp_ptr: 0xEF01,
+                file_object: 0x5000,
+                file_key: 0x9000,
+                ttid: Some(1),
+                io_size: 8,
+                io_flags: 0,
+            },
+        );
+        assert_eq!(correlator.stats().pending_irp_evicted, 1);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].event_name(), "FILE_DELETE");
+        assert_eq!(evicted[0].outcome, FileIoOutcome::Unknown);
     }
 }
