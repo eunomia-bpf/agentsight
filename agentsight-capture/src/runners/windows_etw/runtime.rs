@@ -2,6 +2,9 @@
 // Copyright (c) 2026 eunomia-bpf org.
 
 use super::RunnerError;
+use super::file_io::{
+    FILEIO_PROVIDER_GUID, should_capture_in_callback as should_capture_file_io_in_callback,
+};
 use super::network::{
     EtwNetworkProvider, TCPIP_PROVIDER_GUID, UDPIP_PROVIDER_GUID, should_capture_in_callback,
 };
@@ -18,11 +21,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_PROCESS,
-    EVENT_TRACE_LOGFILEW,
-    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
-    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
-    ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_DISK_FILE_IO, EVENT_TRACE_FLAG_FILE_IO,
+    EVENT_TRACE_FLAG_FILE_IO_INIT, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_PROCESS,
+    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
+    EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
+    PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW,
+    WNODE_FLAG_TRACED_GUID,
 };
 
 const INVALID_PROCESSTRACE_HANDLE_VALUE: u64 = u64::MAX;
@@ -40,6 +44,7 @@ pub(super) enum EtwProviderKind {
     Process,
     TcpIp,
     UdpIp,
+    FileIo,
 }
 
 #[derive(Debug, Clone)]
@@ -60,10 +65,12 @@ pub(super) struct RawEtwEvent {
 struct EtwCallbackState {
     sender: mpsc::Sender<RawEtwEvent>,
     network_sender: Option<mpsc::Sender<RawEtwEvent>>,
+    file_sender: Option<mpsc::Sender<RawEtwEvent>>,
     stopped: AtomicBool,
     sequence: AtomicU64,
     dropped_records: AtomicU64,
     network_dropped_records: AtomicU64,
+    file_dropped_records: AtomicU64,
     callback_errors: AtomicU64,
     stop_errors: AtomicU64,
 }
@@ -72,6 +79,7 @@ struct EtwCallbackState {
 pub(super) struct EtwLossSnapshot {
     pub(super) application_queue_dropped_records: u64,
     pub(super) network_queue_dropped_records: u64,
+    pub(super) file_queue_dropped_records: u64,
     pub(super) callback_errors: u64,
     pub(super) stop_errors: u64,
     pub(super) native_events_lost: u64,
@@ -84,14 +92,17 @@ impl EtwCallbackState {
     fn new(
         sender: mpsc::Sender<RawEtwEvent>,
         network_sender: Option<mpsc::Sender<RawEtwEvent>>,
+        file_sender: Option<mpsc::Sender<RawEtwEvent>>,
     ) -> Self {
         Self {
             sender,
             network_sender,
+            file_sender,
             stopped: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
             dropped_records: AtomicU64::new(0),
             network_dropped_records: AtomicU64::new(0),
+            file_dropped_records: AtomicU64::new(0),
             callback_errors: AtomicU64::new(0),
             stop_errors: AtomicU64::new(0),
         }
@@ -118,10 +129,23 @@ impl EtwCallbackState {
         }
     }
 
-    fn loss_snapshot(&self) -> (u64, u64, u64, u64) {
+    fn enqueue_file(&self, event: RawEtwEvent) -> bool {
+        let Some(file_sender) = &self.file_sender else {
+            return false;
+        };
+        if file_sender.try_send(event).is_ok() {
+            true
+        } else {
+            self.file_dropped_records.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    fn loss_snapshot(&self) -> (u64, u64, u64, u64, u64) {
         (
             self.dropped_records.load(Ordering::Relaxed),
             self.network_dropped_records.load(Ordering::Relaxed),
+            self.file_dropped_records.load(Ordering::Relaxed),
             self.callback_errors.load(Ordering::Relaxed),
             self.stop_errors.load(Ordering::Relaxed),
         )
@@ -169,9 +193,11 @@ impl EtwRuntime {
     pub(super) fn start(
         sender: mpsc::Sender<RawEtwEvent>,
         network_sender: Option<mpsc::Sender<RawEtwEvent>>,
+        file_sender: Option<mpsc::Sender<RawEtwEvent>>,
     ) -> Result<Self, RunnerError> {
         let include_network = network_sender.is_some();
-        let state = Arc::new(EtwCallbackState::new(sender, network_sender));
+        let include_file = file_sender.is_some();
+        let state = Arc::new(EtwCallbackState::new(sender, network_sender, file_sender));
         // A non-SystemTraceControlGuid with SYSTEM_LOGGER_MODE can coexist with
         // the reserved NT Kernel Logger session.
         let mut name_utf16: Vec<u16> = SESSION_NAME.encode_utf16().collect();
@@ -183,15 +209,20 @@ impl EtwRuntime {
         buffer.properties.Wnode.ClientContext = 1;
         buffer.properties.Wnode.Guid = AGENTSIGHT_ETW_CONTROL_GUID;
         buffer.properties.BufferSize = 64;
-        buffer.properties.MinimumBuffers = 16;
-        buffer.properties.MaximumBuffers = 64;
+        buffer.properties.MinimumBuffers = if include_file { 32 } else { 16 };
+        buffer.properties.MaximumBuffers = if include_file { 128 } else { 64 };
         buffer.properties.FlushTimer = 1;
         buffer.properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
-        buffer.properties.EnableFlags = if include_network {
-            EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_NETWORK_TCPIP
-        } else {
-            EVENT_TRACE_FLAG_PROCESS
-        };
+        let mut enable_flags = EVENT_TRACE_FLAG_PROCESS;
+        if include_network {
+            enable_flags |= EVENT_TRACE_FLAG_NETWORK_TCPIP;
+        }
+        if include_file {
+            enable_flags |= EVENT_TRACE_FLAG_DISK_FILE_IO
+                | EVENT_TRACE_FLAG_FILE_IO
+                | EVENT_TRACE_FLAG_FILE_IO_INIT;
+        }
+        buffer.properties.EnableFlags = enable_flags;
         buffer.properties.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
         buffer.properties.LogFileNameOffset = 0;
         buffer.logger_name[..name_utf16.len()].copy_from_slice(&name_utf16);
@@ -459,12 +490,14 @@ impl EtwRuntime {
         let (
             application_queue_dropped_records,
             network_queue_dropped_records,
+            file_queue_dropped_records,
             callback_errors,
             stop_errors,
         ) = self.state.loss_snapshot();
         EtwLossSnapshot {
             application_queue_dropped_records,
             network_queue_dropped_records,
+            file_queue_dropped_records,
             callback_errors,
             stop_errors,
             native_events_lost: self.native_events_lost,
@@ -567,6 +600,11 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             )
         {
             EtwProviderKind::UdpIp
+        } else if state.file_sender.is_some()
+            && guids_equal(&record.EventHeader.ProviderId, &FILEIO_PROVIDER_GUID)
+            && should_capture_file_io_in_callback(record.EventHeader.EventDescriptor.Opcode)
+        {
+            EtwProviderKind::FileIo
         } else {
             return;
         };
@@ -587,6 +625,9 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
                         }
                         EtwProviderKind::TcpIp | EtwProviderKind::UdpIp => {
                             state.network_dropped_records.fetch_add(1, Ordering::Relaxed);
+                        }
+                        EtwProviderKind::FileIo => {
+                            state.file_dropped_records.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     return;
@@ -612,6 +653,9 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             }
             EtwProviderKind::TcpIp | EtwProviderKind::UdpIp => {
                 state.enqueue_network(event);
+            }
+            EtwProviderKind::FileIo => {
+                state.enqueue_file(event);
             }
         }
     }));
@@ -648,7 +692,7 @@ mod tests {
     #[tokio::test]
     async fn bounded_queue_loss_is_explicit() {
         let (sender, mut receiver) = mpsc::channel(1);
-        let state = EtwCallbackState::new(sender, None);
+        let state = EtwCallbackState::new(sender, None, None);
         let event = RawEtwEvent {
             provider: EtwProviderKind::Process,
             sequence: 0,
@@ -665,6 +709,7 @@ mod tests {
         assert!(!state.enqueue(event));
         assert_eq!(state.loss_snapshot().0, 1);
         assert_eq!(state.loss_snapshot().1, 0);
+        assert_eq!(state.loss_snapshot().2, 0);
         assert!(receiver.try_recv().is_ok());
     }
 
@@ -672,7 +717,8 @@ mod tests {
     async fn network_queue_saturation_does_not_drop_process_events() {
         let (proc_tx, mut proc_rx) = mpsc::channel(2);
         let (net_tx, mut net_rx) = mpsc::channel(1);
-        let state = EtwCallbackState::new(proc_tx, Some(net_tx));
+        let (file_tx, mut file_rx) = mpsc::channel(1);
+        let state = EtwCallbackState::new(proc_tx, Some(net_tx), Some(file_tx));
         let proc_event = RawEtwEvent {
             provider: EtwProviderKind::Process,
             sequence: 0,
@@ -697,14 +743,30 @@ mod tests {
             flags: 0,
             user_data: Vec::new(),
         };
+        let file_event = RawEtwEvent {
+            provider: EtwProviderKind::FileIo,
+            sequence: 2,
+            timestamp: 0,
+            process_id: 1,
+            thread_id: 1,
+            event_id: 68,
+            version: 3,
+            opcode: 68,
+            flags: 0,
+            user_data: Vec::new(),
+        };
         assert!(state.enqueue_network(net_event.clone()));
         assert!(!state.enqueue_network(net_event));
+        assert!(state.enqueue_file(file_event.clone()));
+        assert!(!state.enqueue_file(file_event));
         assert!(state.enqueue(proc_event));
-        let (proc_drops, net_drops, _, _) = state.loss_snapshot();
+        let (proc_drops, net_drops, file_drops, _, _) = state.loss_snapshot();
         assert_eq!(proc_drops, 0);
         assert_eq!(net_drops, 1);
+        assert_eq!(file_drops, 1);
         assert!(proc_rx.try_recv().is_ok());
         assert!(net_rx.try_recv().is_ok());
+        assert!(file_rx.try_recv().is_ok());
     }
 
     #[test]
