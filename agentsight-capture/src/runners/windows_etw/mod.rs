@@ -18,10 +18,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use file_io::{
-    CorrelatedFileActivity, FILEIO_PROVIDER_GUID_STR, FileIoCorrelator, FileIoRecord,
-    fileio_opcode, parse_file_io_event,
-};
+use file_io::{CorrelatedFileActivity, FILEIO_PROVIDER_GUID_STR, FileIoCorrelator, FileIoRecord, parse_file_io_event};
 use network::{EtwNetworkOp, EtwNetworkProvider, NetworkEtwRecord, parse_network_event};
 use payload::{
     EtwProcessPhase, ProcessEtwRecord, event_pointer_size, filetime_to_unix_millis,
@@ -633,20 +630,6 @@ impl EtwEventProcessor {
         };
 
         match record {
-            FileIoRecord::Name {
-                opcode: fileio_opcode::FILE_DELETE,
-                ..
-            }
-            | FileIoRecord::SimpleOp {
-                opcode: fileio_opcode::CLOSE,
-                ..
-            } => {
-                if !replay && !self.pending_file_events.is_empty() {
-                    return true;
-                }
-                self.file_correlator.observe_name_or_close(&record);
-                false
-            }
             FileIoRecord::Name { .. } | FileIoRecord::SimpleOp { .. } => {
                 self.file_correlator.observe_name_or_close(&record);
                 false
@@ -1314,7 +1297,7 @@ fn current_unix_millis() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::file_io::NtDevicePathMapper;
+    use super::file_io::{NtDevicePathMapper, fileio_opcode};
     use super::file_io::tests::{
         build_create_v3_payload, build_info_v3_payload, build_name_payload, build_op_end_payload,
         build_rw_v3_payload,
@@ -2194,5 +2177,63 @@ mod tests {
         assert_eq!(diag.data["event"], "ETW_DECODE_ERROR");
         assert_eq!(diag.data["reason"], "decode_file_payload_failed");
         assert_eq!(diag.data["provider"], "FileIo");
+    }
+
+    #[test]
+    fn sentinel_pid_and_system_closes_never_evict_pending_file_events() {
+        let mut processor = EtwEventProcessor::with_pending_limits(100, false, 4, 4, 2);
+        let loss = EtwLossSnapshot::default();
+
+        // 1. ETW no-context PID u32::MAX is filtered immediately, never deferred.
+        processor.convert_file(
+            raw_file_event(
+                1,
+                1_000,
+                u32::MAX,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(8, 0x100, 0x200, 1, 0, 0, 0, r"C:\Windows\System32\x.dll"),
+            ),
+            loss,
+        );
+        assert_eq!(processor.file_filtered_events, 1);
+        assert!(processor.pending_file_events.is_empty());
+
+        // 2. While an unresolved child request waits in pending_file_events, incoming
+        // system-wide CLOSE records never enter or evict pending_file_events.
+        processor.convert_file(
+            raw_file_event(
+                2,
+                1_005,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(8, 0x101, 0x201, 1, 0, 0x80, 3, r"C:\repo\pending.txt"),
+            ),
+            loss,
+        );
+        assert_eq!(processor.pending_file_events.len(), 1);
+
+        for (seq, file_obj) in [(3, 0x300), (4, 0x301), (5, 0x302), (6, 0x303)] {
+            processor.convert_file(
+                raw_file_event(
+                    seq,
+                    1_010 + seq as i64,
+                    u32::MAX,
+                    fileio_opcode::CLOSE,
+                    3,
+                    crate::runners::windows_etw::file_io::tests::build_simple_v3_payload(
+                        8,
+                        0x400 + seq,
+                        file_obj,
+                        0,
+                        1,
+                    ),
+                ),
+                loss,
+            );
+        }
+        assert_eq!(processor.pending_file_events.len(), 1);
+        assert_eq!(processor.file_pending_evicted, 0);
     }
 }
