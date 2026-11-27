@@ -36,4 +36,6 @@ pub use fake::FakeRunner;
 pub use lima::{LimaConfig, LimaRunner};
 pub use process::ProcessRunner;
 #[cfg(windows)]
-pub use windows_etw::{WindowsEtwProcessRunner, current_process_token_is_elevated};
+pub use windows_etw::{
+    WindowsEtwProcessRunner, WindowsEtwSessionKind, current_process_token_is_elevated,
+};
