@@ -63,8 +63,12 @@ impl MaterializedView {
             }
             EventKind::ProcessExec => self.ingest_process_audit(event, "exec"),
             EventKind::ProcessExit => self.ingest_process_audit(event, "exit"),
-            EventKind::FsOpen if is_writable_open(event) => self.ingest_file_audit(event),
-            EventKind::FsWrite | EventKind::FsMutation => self.ingest_file_audit(event),
+            EventKind::FsOpen if is_writable_open(event) || is_explicit_file_failure(event) => {
+                self.ingest_file_audit(event)
+            }
+            EventKind::FsRead | EventKind::FsWrite | EventKind::FsMutation => {
+                self.ingest_file_audit(event)
+            }
             EventKind::Unknown if is_process_summary_write_event(event) => {
                 self.ingest_file_audit(event)
             }
@@ -787,7 +791,10 @@ impl MaterializedView {
             .attributes
             .get("path")
             .or_else(|| event.attributes.get("filepath"))
+            .or_else(|| event.attributes.get("detail"))
             .and_then(Value::as_str);
+        let action = file_audit_action(event);
+        let status = file_audit_status(event);
         self.emit_audit_event(AuditEventRow {
             id: format!("audit-{}", event.event_id),
             timestamp_ms: event.timestamp_ms,
@@ -795,9 +802,9 @@ impl MaterializedView {
             pid: event.pid,
             comm: event.comm.clone(),
             subject: event.comm.clone(),
-            action: Some("write".to_string()),
+            action: Some(action.to_string()),
             target: target.map(str::to_string),
-            status: Some("observed".to_string()),
+            status: Some(status.to_string()),
             summary: event.summary.clone(),
             details: event.attributes.clone(),
             view_source: "view".to_string(),
@@ -986,6 +993,57 @@ fn is_writable_open(event: &CanonicalEvent) -> bool {
     const O_TRUNC: i64 = 0o1000;
     const O_APPEND: i64 = 0o2000;
     (flags & O_ACCMODE) != 0 || (flags & (O_CREAT | O_TRUNC | O_APPEND)) != 0
+}
+
+fn file_audit_action(event: &CanonicalEvent) -> &'static str {
+    if let Some(action) = event.attributes.get("action").and_then(Value::as_str) {
+        return match action {
+            "create" => "create",
+            "overwrite" => "overwrite",
+            "supersede" => "supersede",
+            "write" => "write",
+            "read" => "read",
+            "delete" | "unlink" => "delete",
+            "rename" => "rename",
+            "link" => "link",
+            "truncate" => "truncate",
+            "set_info" => "set_info",
+            "open" => "open",
+            _ => "write",
+        };
+    }
+    if event.kind == EventKind::FsRead {
+        return "read";
+    }
+    if event.kind == EventKind::FsOpen && !is_writable_open(event) {
+        return "open";
+    }
+    match process_event_name(&event.attributes) {
+        Some(name) if name.contains("FILE_CREATE") => "create",
+        Some(name) if name.contains("FILE_DELETE") || name.contains("FILE_UNLINK") => "delete",
+        Some(name) if name.contains("FILE_RENAME") => "rename",
+        Some(name) if name.contains("FILE_LINK") => "link",
+        Some(name) if name.contains("FILE_SET_INFO") => "set_info",
+        _ => "write",
+    }
+}
+
+fn file_audit_status(event: &CanonicalEvent) -> &'static str {
+    let raw = event
+        .attributes
+        .get("outcome")
+        .or_else(|| event.attributes.get("status"))
+        .and_then(Value::as_str);
+    match raw {
+        Some("success") => "success",
+        Some("failure") => "failure",
+        Some("unknown") => "unknown",
+        _ => "observed",
+    }
+}
+
+fn is_explicit_file_failure(event: &CanonicalEvent) -> bool {
+    file_audit_status(event) == "failure"
 }
 
 fn is_process_summary_write_event(event: &CanonicalEvent) -> bool {
@@ -1674,5 +1732,123 @@ mod tests {
             |row| row.http_exchange_id.as_deref() == Some("another-exchange")
                 && row.correlation_status.as_deref() == Some("unlinked")
         ));
+    }
+
+    #[test]
+    fn projects_file_actions_outcomes_and_keeps_reads_distinct_from_mutations() {
+        let mut view = MaterializedView::new();
+
+        for (ts, comm, data) in [
+            // Legacy writable open -> action="write", status="observed"
+            (
+                1000,
+                "claude",
+                json!({
+                    "event": "FILE_OPEN",
+                    "filepath": "/tmp/legacy.txt",
+                    "flags": 1
+                }),
+            ),
+            // Legacy readonly open -> ignored
+            (
+                1001,
+                "claude",
+                json!({
+                    "event": "FILE_OPEN",
+                    "filepath": "/tmp/readonly.txt",
+                    "flags": 0
+                }),
+            ),
+            // Explicit ETW file events
+            (
+                1002,
+                "codex.exe",
+                json!({
+                    "event": "FILE_CREATE",
+                    "action": "create",
+                    "outcome": "success",
+                    "path": r"C:\work\created.txt"
+                }),
+            ),
+            (
+                1003,
+                "codex.exe",
+                json!({
+                    "event": "FILE_DELETE",
+                    "action": "delete",
+                    "outcome": "failure",
+                    "nt_status": "0xC0000121",
+                    "path": r"C:\work\locked.txt"
+                }),
+            ),
+            (
+                1004,
+                "codex.exe",
+                json!({
+                    "event": "FILE_WRITE",
+                    "action": "write",
+                    "outcome": "unknown",
+                    "path": r"C:\work\inflight.txt"
+                }),
+            ),
+            (
+                1005,
+                "codex.exe",
+                json!({
+                    "event": "FILE_READ",
+                    "action": "read",
+                    "outcome": "success",
+                    "path": r"C:\work\readme.md"
+                }),
+            ),
+            (
+                1006,
+                "codex.exe",
+                json!({
+                    "event": "FILE_OPEN",
+                    "action": "open",
+                    "outcome": "failure",
+                    "nt_status": "0xC0000022",
+                    "path": r"C:\work\secret.txt"
+                }),
+            ),
+        ] {
+            view.ingest_event(&Event::new_with_timestamp(
+                ts,
+                "process".to_string(),
+                42,
+                comm.to_string(),
+                data,
+            ))
+            .unwrap();
+        }
+
+        let audits = view.audit_rows(Some("file"), 20);
+        assert_eq!(audits.len(), 6);
+        let by_target: std::collections::HashMap<_, _> = audits
+            .iter()
+            .filter_map(|row| row.target.as_deref().map(|t| (t, row)))
+            .collect();
+
+        assert!(!by_target.contains_key("/tmp/readonly.txt"));
+        assert_eq!(by_target["/tmp/legacy.txt"].action.as_deref(), Some("write"));
+        assert_eq!(by_target["/tmp/legacy.txt"].status.as_deref(), Some("observed"));
+
+        assert_eq!(by_target[r"C:\work\created.txt"].action.as_deref(), Some("create"));
+        assert_eq!(by_target[r"C:\work\created.txt"].status.as_deref(), Some("success"));
+
+        assert_eq!(by_target[r"C:\work\locked.txt"].action.as_deref(), Some("delete"));
+        assert_eq!(by_target[r"C:\work\locked.txt"].status.as_deref(), Some("failure"));
+
+        assert_eq!(by_target[r"C:\work\inflight.txt"].action.as_deref(), Some("write"));
+        assert_eq!(by_target[r"C:\work\inflight.txt"].status.as_deref(), Some("unknown"));
+
+        // Reads never become "write"
+        assert_eq!(by_target[r"C:\work\readme.md"].action.as_deref(), Some("read"));
+        assert_eq!(by_target[r"C:\work\readme.md"].status.as_deref(), Some("success"));
+
+        // Failed open renders as open + failure
+        assert_eq!(by_target[r"C:\work\secret.txt"].action.as_deref(), Some("open"));
+        assert_eq!(by_target[r"C:\work\secret.txt"].status.as_deref(), Some("failure"));
     }
 }
