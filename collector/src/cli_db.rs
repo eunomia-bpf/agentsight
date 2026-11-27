@@ -199,6 +199,18 @@ impl SessionSummary {
                 .unwrap_or_else(|| target.host.clone());
             *endpoint_counts.entry(endpoint).or_default() += target.count.max(0) as usize;
         }
+        if network_events == 0 {
+            for row in snap
+                .audit_events
+                .iter()
+                .filter(|row| row.audit_type == "network")
+            {
+                network_events += 1;
+                if let Some(target) = row.target.as_ref().filter(|target| !target.is_empty()) {
+                    *endpoint_counts.entry(target.clone()).or_default() += 1;
+                }
+            }
+        }
         let endpoints = sorted_top_counts(endpoint_counts, 8)
             .into_iter()
             .map(|(endpoint, count)| format!("{endpoint}({count})"))
@@ -606,5 +618,230 @@ mod tests {
             r"C:\Users\dev\repo"
         );
         assert_eq!(file_directory(r"C:\top.txt"), r"C:\");
+    }
+
+    #[test]
+    fn sqlite_summary_aggregates_windows_etw_process_file_and_network_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("windows-etw-roundtrip.db");
+        let mut view = MaterializedView::new();
+        view.add_sink(Box::new(SqliteStore::open(&db).unwrap()));
+
+        for event in [
+            Event::new_with_timestamp(
+                1_000,
+                "process".to_string(),
+                200,
+                "child.exe".to_string(),
+                json!({
+                    "event": "EXEC",
+                    "pid": 200,
+                    "ppid": 100,
+                    "comm": "child.exe",
+                    "filename": "child.exe",
+                    "process_instance_id": 1,
+                    "capture_root_pid": 100
+                }),
+            ),
+            Event::new_with_timestamp(
+                1_010,
+                "process".to_string(),
+                200,
+                "child.exe".to_string(),
+                json!({
+                    "event": "FILE_READ",
+                    "action": "read",
+                    "mutation": false,
+                    "outcome": "success",
+                    "path": r"C:\repo\readonly_probe.txt",
+                    "process_instance_id": 1,
+                    "capture_root_pid": 100
+                }),
+            ),
+            Event::new_with_timestamp(
+                1_020,
+                "process".to_string(),
+                200,
+                "child.exe".to_string(),
+                json!({
+                    "event": "FILE_CREATE",
+                    "action": "create",
+                    "mutation": true,
+                    "outcome": "success",
+                    "path": r"C:\repo\created.txt",
+                    "process_instance_id": 1,
+                    "capture_root_pid": 100
+                }),
+            ),
+            Event::new_with_timestamp(
+                1_030,
+                "process".to_string(),
+                200,
+                "child.exe".to_string(),
+                json!({
+                    "event": "FILE_WRITE",
+                    "action": "write",
+                    "mutation": true,
+                    "outcome": "success",
+                    "path": r"C:\repo\created.txt",
+                    "size": 24,
+                    "process_instance_id": 1,
+                    "capture_root_pid": 100
+                }),
+            ),
+            Event::new_with_timestamp(
+                1_040,
+                "process".to_string(),
+                200,
+                "child.exe".to_string(),
+                json!({
+                    "event": "FILE_DELETE",
+                    "action": "delete",
+                    "mutation": true,
+                    "outcome": "failure",
+                    "nt_status": "0xC0000043",
+                    "path": r"C:\repo\locked.txt",
+                    "process_instance_id": 1,
+                    "capture_root_pid": 100
+                }),
+            ),
+            Event::new_with_timestamp(
+                1_050,
+                "process".to_string(),
+                200,
+                "child.exe".to_string(),
+                json!({
+                    "event": "FILE_RENAME",
+                    "action": "rename",
+                    "mutation": true,
+                    "outcome": "success",
+                    "path": r"C:\repo\created.txt",
+                    "target_path": r"C:\repo\renamed.txt",
+                    "process_instance_id": 1,
+                    "capture_root_pid": 100
+                }),
+            ),
+            Event::new_with_timestamp(
+                1_060,
+                "process".to_string(),
+                200,
+                "child.exe".to_string(),
+                json!({
+                    "event": "NET_CONNECT",
+                    "pid": 200,
+                    "comm": "child.exe",
+                    "detail": "127.0.0.1:58175",
+                    "protocol": "tcp",
+                    "ip_version": 4,
+                    "port": 58175,
+                    "local_endpoint": "127.0.0.1:58176",
+                    "peer_endpoint": "127.0.0.1:58175",
+                    "process_instance_id": 1,
+                    "capture_root_pid": 100
+                }),
+            ),
+            Event::new_with_timestamp(
+                1_070,
+                "process".to_string(),
+                200,
+                "child.exe".to_string(),
+                json!({
+                    "event": "NET_UDP_SEND",
+                    "pid": 200,
+                    "comm": "child.exe",
+                    "detail": "127.0.0.1:59553",
+                    "protocol": "udp",
+                    "ip_version": 4,
+                    "port": 59553,
+                    "local_endpoint": "127.0.0.1:59554",
+                    "peer_endpoint": "127.0.0.1:59553",
+                    "process_instance_id": 1,
+                    "capture_root_pid": 100
+                }),
+            ),
+            Event::new_with_timestamp(
+                1_200,
+                "process".to_string(),
+                200,
+                "child.exe".to_string(),
+                json!({
+                    "event": "EXIT",
+                    "pid": 200,
+                    "ppid": 100,
+                    "comm": "child.exe",
+                    "exit_code": 0,
+                    "process_instance_id": 1,
+                    "capture_root_pid": 100
+                }),
+            ),
+        ] {
+            view.ingest_event(&event).unwrap();
+        }
+        drop(view);
+
+        let reopened = load_agentsight_view(Some(db.to_str().unwrap())).unwrap();
+        let summary = SessionSummary::from_view(&reopened).unwrap();
+        assert_eq!(summary.processes.get("child.exe"), Some(&1));
+        assert_eq!(summary.process_exits.get("success"), Some(&1));
+        assert_eq!(summary.file_access.events, 5);
+        assert_eq!(summary.file_access.actions.get("read"), Some(&1));
+        assert_eq!(summary.file_access.actions.get("create"), Some(&1));
+        assert_eq!(summary.file_access.actions.get("write"), Some(&1));
+        assert_eq!(summary.file_access.actions.get("delete"), Some(&1));
+        assert_eq!(summary.file_access.actions.get("rename"), Some(&1));
+        assert_eq!(summary.file_access.outcomes.get("success"), Some(&4));
+        assert_eq!(summary.file_access.outcomes.get("failure"), Some(&1));
+        assert_eq!(summary.network_events, 2);
+        assert!(summary.endpoints.contains(&"127.0.0.1:58175(1)".to_string()));
+        assert!(summary.endpoints.contains(&"127.0.0.1:59553(1)".to_string()));
+
+        let net_rows = reopened.audit_rows(Some("network"), 10);
+        assert_eq!(net_rows.len(), 2);
+        let file_rows = reopened.audit_rows(Some("file"), 10);
+        assert_eq!(file_rows.len(), 5);
+    }
+
+    #[test]
+    fn sqlite_summary_prefers_http_network_targets_over_socket_audits_when_both_exist() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("network-priority.db");
+        let mut view = MaterializedView::new();
+        view.add_sink(Box::new(SqliteStore::open(&db).unwrap()));
+
+        for event in [
+            Event::new_with_timestamp(
+                1_000,
+                "http_parser".to_string(),
+                42,
+                "claude".to_string(),
+                json!({
+                    "tid": 7,
+                    "message_type": "request",
+                    "method": "POST",
+                    "path": "/v1/messages",
+                    "headers": {"host": "api.anthropic.com"}
+                }),
+            ),
+            Event::new_with_timestamp(
+                1_050,
+                "process".to_string(),
+                42,
+                "claude".to_string(),
+                json!({
+                    "event": "NET_CONNECT",
+                    "detail": "1.2.3.4:443"
+                }),
+            ),
+        ] {
+            view.ingest_event(&event).unwrap();
+        }
+        drop(view);
+
+        let summary = sqlite_summary(&db);
+        assert_eq!(summary.network_events, 1);
+        assert_eq!(
+            summary.endpoints,
+            vec!["api.anthropic.com/v1/messages(1)".to_string()]
+        );
     }
 }
