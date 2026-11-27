@@ -486,7 +486,7 @@ fn web_server_for_capture(
     })
 }
 
-async fn start_web_server_silent_if_enabled(
+pub(crate) async fn start_web_server_silent_if_enabled(
     enable_server: bool,
     listen: &str,
     port: u16,
@@ -535,6 +535,7 @@ async fn start_web_server_silent_if_enabled(
     }))
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) async fn run_trace_silent_until_cancel(
     binary_extractor: &BinaryExtractor,
     mut cfg: TraceConfig,

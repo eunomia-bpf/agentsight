@@ -44,6 +44,9 @@ pub(crate) fn run_live_top_tui(
     )
 }
 
+#[cfg(target_os = "windows")]
+const TUI_RECORD_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+#[cfg(not(target_os = "windows"))]
 const TUI_RECORD_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 struct LiveTopTerminalGuard;
