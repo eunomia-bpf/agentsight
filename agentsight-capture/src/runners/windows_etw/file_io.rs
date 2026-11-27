@@ -61,15 +61,14 @@ pub(super) mod fileio_opcode {
     pub(crate) const SET_LINK_PATH: u8 = 81;
 }
 
-/// Filters out high-volume read and metadata-only `FileIo` opcodes inside the
-/// ETW callback before cloning the payload onto the bounded file queue.
+/// Filters out high-volume read, rundown, and metadata-only `FileIo` opcodes
+/// inside the ETW callback before inspecting payload fields or cloning bytes.
 pub(super) fn should_capture_in_callback(opcode: u8) -> bool {
     matches!(
         opcode,
         fileio_opcode::NAME
             | fileio_opcode::FILE_CREATE
             | fileio_opcode::FILE_DELETE
-            | fileio_opcode::FILE_RUNDOWN
             | fileio_opcode::CREATE
             | fileio_opcode::CLOSE
             | fileio_opcode::WRITE
@@ -81,6 +80,88 @@ pub(super) fn should_capture_in_callback(opcode: u8) -> bool {
             | fileio_opcode::RENAME_PATH
             | fileio_opcode::SET_LINK_PATH
     )
+}
+
+fn file_info_op_kind(info_class: u32) -> Option<FileIoOpKind> {
+    match info_class {
+        FILE_INFO_DISPOSITION | FILE_INFO_DISPOSITION_EX => Some(FileIoOpKind::Delete),
+        FILE_INFO_RENAME | FILE_INFO_RENAME_EX => Some(FileIoOpKind::Rename),
+        FILE_INFO_LINK | FILE_INFO_LINK_EX => Some(FileIoOpKind::Link),
+        FILE_INFO_ALLOCATION | FILE_INFO_END_OF_FILE => Some(FileIoOpKind::Truncate),
+        _ => None,
+    }
+}
+
+fn is_mutating_info_class(info_class: u32) -> bool {
+    file_info_op_kind(info_class).is_some()
+}
+
+fn read_u32_le_at(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn read_ptr_at(data: &[u8], offset: usize, pointer_size: usize) -> Option<u64> {
+    match pointer_size {
+        4 => read_u32_le_at(data, offset).map(u64::from),
+        8 => {
+            let bytes = data.get(offset..offset + 8)?;
+            Some(u64::from_le_bytes(bytes.try_into().ok()?))
+        }
+        _ => None,
+    }
+}
+
+/// Filters non-mutating `SetInfo` classes (such as `FilePositionInformation`)
+/// inside the ETW callback before cloning the payload onto the file queue.
+/// Truncated or unknown-version payloads are kept so `EtwEventProcessor` can
+/// still report `ETW_DECODE_ERROR`.
+pub(super) fn should_capture_payload_in_callback(
+    opcode: u8,
+    version: u8,
+    pointer_size: usize,
+    data: &[u8],
+) -> bool {
+    if !should_capture_in_callback(opcode) {
+        return false;
+    }
+    if opcode == fileio_opcode::SET_INFO && matches!(pointer_size, 4 | 8) {
+        let info_class = match version {
+            3 => read_u32_le_at(data, 4 * pointer_size + 4),
+            2 => read_u32_le_at(data, 5 * pointer_size),
+            _ => None,
+        };
+        if let Some(info_class) = info_class {
+            return is_mutating_info_class(info_class);
+        }
+    }
+    true
+}
+
+/// Peeks the `IrpPtr` field from a captured `FileIo` v2/v3 request or `OpEnd`
+/// payload without heap allocation.
+pub(super) fn peek_file_irp_ptr(
+    opcode: u8,
+    version: u8,
+    pointer_size: usize,
+    data: &[u8],
+) -> Option<u64> {
+    if !matches!(pointer_size, 4 | 8) || !matches!(version, 2 | 3) {
+        return None;
+    }
+    let offset = match opcode {
+        fileio_opcode::CREATE
+        | fileio_opcode::SET_INFO
+        | fileio_opcode::DELETE
+        | fileio_opcode::RENAME
+        | fileio_opcode::OP_END
+        | fileio_opcode::DELETE_PATH
+        | fileio_opcode::RENAME_PATH
+        | fileio_opcode::SET_LINK_PATH => 0,
+        fileio_opcode::WRITE => 8,
+        _ => return None,
+    };
+    read_ptr_at(data, offset, pointer_size)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1136,13 +1217,7 @@ impl FileIoCorrelator {
                     fileio_opcode::DELETE | fileio_opcode::DELETE_PATH => FileIoOpKind::Delete,
                     fileio_opcode::RENAME | fileio_opcode::RENAME_PATH => FileIoOpKind::Rename,
                     fileio_opcode::SET_LINK_PATH => FileIoOpKind::Link,
-                    fileio_opcode::SET_INFO => match info_class {
-                        FILE_INFO_DISPOSITION | FILE_INFO_DISPOSITION_EX => FileIoOpKind::Delete,
-                        FILE_INFO_RENAME | FILE_INFO_RENAME_EX => FileIoOpKind::Rename,
-                        FILE_INFO_LINK | FILE_INFO_LINK_EX => FileIoOpKind::Link,
-                        FILE_INFO_ALLOCATION | FILE_INFO_END_OF_FILE => FileIoOpKind::Truncate,
-                        _ => return None,
-                    },
+                    fileio_opcode::SET_INFO => file_info_op_kind(info_class)?,
                     _ => return None,
                 };
                 let translated_name = file_name
@@ -1641,12 +1716,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn callback_allowlist_filters_high_volume_reads_and_metadata_queries() {
+    fn callback_allowlist_filters_high_volume_reads_rundowns_and_metadata_queries() {
         for allowed in [
             fileio_opcode::NAME,
             fileio_opcode::FILE_CREATE,
             fileio_opcode::FILE_DELETE,
-            fileio_opcode::FILE_RUNDOWN,
             fileio_opcode::CREATE,
             fileio_opcode::CLOSE,
             fileio_opcode::WRITE,
@@ -1661,6 +1735,7 @@ pub(super) mod tests {
             assert!(should_capture_in_callback(allowed), "opcode {allowed}");
         }
         for dropped in [
+            fileio_opcode::FILE_RUNDOWN,
             fileio_opcode::CLEANUP,
             fileio_opcode::READ,
             fileio_opcode::DIR_ENUM,
@@ -1670,6 +1745,118 @@ pub(super) mod tests {
             77,
         ] {
             assert!(!should_capture_in_callback(dropped), "opcode {dropped}");
+        }
+    }
+
+    #[test]
+    fn callback_payload_filter_drops_non_mutating_set_info_and_peeks_irp_ptrs() {
+        for ptr_size in [4, 8] {
+            let mutating_set_info_v3 = build_info_v3_payload(
+                ptr_size,
+                0x1111,
+                0x2000,
+                0x3000,
+                0,
+                10,
+                FILE_INFO_END_OF_FILE,
+                None,
+            );
+            assert!(should_capture_payload_in_callback(
+                fileio_opcode::SET_INFO,
+                3,
+                ptr_size,
+                &mutating_set_info_v3,
+            ));
+
+            let position_set_info_v3 = build_info_v3_payload(
+                ptr_size,
+                0x1111,
+                0x2000,
+                0x3000,
+                0,
+                10,
+                14, // FilePositionInformation
+                None,
+            );
+            assert!(!should_capture_payload_in_callback(
+                fileio_opcode::SET_INFO,
+                3,
+                ptr_size,
+                &position_set_info_v3,
+            ));
+
+            // v2 SetInfo layout: IrpPtr(ptr), TTID(ptr), FileObject(ptr), FileKey(ptr), ExtraInfo(ptr), InfoClass(u32)
+            let mut set_info_v2_pos = Vec::new();
+            for val in [0x1111_u64, 10, 0x2000, 0x3000, 0] {
+                push_ptr(&mut set_info_v2_pos, ptr_size, val);
+            }
+            set_info_v2_pos.extend(14_u32.to_le_bytes());
+            assert!(!should_capture_payload_in_callback(
+                fileio_opcode::SET_INFO,
+                2,
+                ptr_size,
+                &set_info_v2_pos,
+            ));
+            let mut set_info_v2_mut = set_info_v2_pos[..5 * ptr_size].to_vec();
+            set_info_v2_mut.extend(FILE_INFO_DISPOSITION.to_le_bytes());
+            assert!(should_capture_payload_in_callback(
+                fileio_opcode::SET_INFO,
+                2,
+                ptr_size,
+                &set_info_v2_mut,
+            ));
+
+            // Truncated SetInfo must still pass through to trigger decode diagnostic.
+            assert!(should_capture_payload_in_callback(
+                fileio_opcode::SET_INFO,
+                3,
+                ptr_size,
+                &[0_u8; 4],
+            ));
+
+            let create = build_create_v3_payload(
+                ptr_size,
+                0xCAFE,
+                0x5000,
+                1,
+                0,
+                0,
+                0,
+                r"C:\a.txt",
+            );
+            assert_eq!(
+                peek_file_irp_ptr(fileio_opcode::CREATE, 3, ptr_size, &create),
+                Some(0xCAFE)
+            );
+            let write = build_rw_v3_payload(ptr_size, 128, 0xBEEF, 0x5000, 0, 1, 64, 0);
+            assert_eq!(
+                peek_file_irp_ptr(fileio_opcode::WRITE, 3, ptr_size, &write),
+                Some(0xBEEF)
+            );
+            let op_end = build_op_end_payload(ptr_size, 0xBEEF, 64, 0);
+            assert_eq!(
+                peek_file_irp_ptr(fileio_opcode::OP_END, 3, ptr_size, &op_end),
+                Some(0xBEEF)
+            );
+            let rename_path = build_info_v3_payload(
+                ptr_size,
+                0xDEAD,
+                0x5000,
+                0,
+                0,
+                1,
+                FILE_INFO_RENAME_EX,
+                Some(r"C:\b.txt"),
+            );
+            assert_eq!(
+                peek_file_irp_ptr(fileio_opcode::RENAME_PATH, 3, ptr_size, &rename_path),
+                Some(0xDEAD)
+            );
+            let close = build_simple_v3_payload(ptr_size, 0x9999, 0x5000, 0, 1);
+            assert_eq!(
+                peek_file_irp_ptr(fileio_opcode::CLOSE, 3, ptr_size, &close),
+                None
+            );
         }
     }
 

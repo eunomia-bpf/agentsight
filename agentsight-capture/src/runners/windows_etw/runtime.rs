@@ -3,14 +3,17 @@
 
 use super::RunnerError;
 use super::file_io::{
-    FILEIO_PROVIDER_GUID, should_capture_in_callback as should_capture_file_io_in_callback,
+    FILEIO_PROVIDER_GUID, fileio_opcode, peek_file_irp_ptr,
+    should_capture_payload_in_callback as should_capture_file_io_payload_in_callback,
 };
 use super::network::{
     EtwNetworkProvider, TCPIP_PROVIDER_GUID, UDPIP_PROVIDER_GUID, should_capture_in_callback,
 };
+use super::payload::event_pointer_size;
+use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -21,13 +24,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_DISK_FILE_IO, EVENT_TRACE_FLAG_FILE_IO,
-    EVENT_TRACE_FLAG_FILE_IO_INIT, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_PROCESS,
-    EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-    EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW,
-    WNODE_FLAG_TRACED_GUID,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_FILE_IO, EVENT_TRACE_FLAG_FILE_IO_INIT,
+    EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
+    PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
+    ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
 };
+
+const MAX_CALLBACK_FILE_IRPS: usize = 8_192;
 
 const INVALID_PROCESSTRACE_HANDLE_VALUE: u64 = u64::MAX;
 const ETW_STARTUP_PROBE: Duration = Duration::from_millis(100);
@@ -62,10 +66,48 @@ pub(super) struct RawEtwEvent {
     pub(super) user_data: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct CallbackFileIrpFilter {
+    capacity: usize,
+    active: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl CallbackFileIrpFilter {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            active: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn record_active_irp(&mut self, irp_ptr: u64) {
+        if irp_ptr == 0 || !self.active.insert(irp_ptr) {
+            return;
+        }
+        while self.active.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.active.remove(&oldest);
+        }
+        self.order.push_back(irp_ptr);
+    }
+
+    fn take_active_irp(&mut self, irp_ptr: u64) -> bool {
+        if irp_ptr == 0 {
+            return false;
+        }
+        self.active.remove(&irp_ptr)
+    }
+}
+
 struct EtwCallbackState {
     sender: mpsc::Sender<RawEtwEvent>,
     network_sender: Option<mpsc::Sender<RawEtwEvent>>,
     file_sender: Option<mpsc::Sender<RawEtwEvent>>,
+    active_file_irps: Mutex<CallbackFileIrpFilter>,
     stopped: AtomicBool,
     sequence: AtomicU64,
     dropped_records: AtomicU64,
@@ -98,6 +140,7 @@ impl EtwCallbackState {
             sender,
             network_sender,
             file_sender,
+            active_file_irps: Mutex::new(CallbackFileIrpFilter::new(MAX_CALLBACK_FILE_IRPS)),
             stopped: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
             dropped_records: AtomicU64::new(0),
@@ -106,6 +149,19 @@ impl EtwCallbackState {
             callback_errors: AtomicU64::new(0),
             stop_errors: AtomicU64::new(0),
         }
+    }
+
+    fn record_active_file_irp(&self, irp_ptr: u64) {
+        if let Ok(mut guard) = self.active_file_irps.lock() {
+            guard.record_active_irp(irp_ptr);
+        }
+    }
+
+    fn take_active_file_irp(&self, irp_ptr: u64) -> bool {
+        let Ok(mut guard) = self.active_file_irps.lock() else {
+            return false;
+        };
+        guard.take_active_irp(irp_ptr)
     }
 
     fn enqueue(&self, event: RawEtwEvent) -> bool {
@@ -218,9 +274,7 @@ impl EtwRuntime {
             enable_flags |= EVENT_TRACE_FLAG_NETWORK_TCPIP;
         }
         if include_file {
-            enable_flags |= EVENT_TRACE_FLAG_DISK_FILE_IO
-                | EVENT_TRACE_FLAG_FILE_IO
-                | EVENT_TRACE_FLAG_FILE_IO_INIT;
+            enable_flags |= EVENT_TRACE_FLAG_FILE_IO | EVENT_TRACE_FLAG_FILE_IO_INIT;
         }
         buffer.properties.EnableFlags = enable_flags;
         buffer.properties.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
@@ -602,22 +656,21 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             EtwProviderKind::UdpIp
         } else if state.file_sender.is_some()
             && guids_equal(&record.EventHeader.ProviderId, &FILEIO_PROVIDER_GUID)
-            && should_capture_file_io_in_callback(record.EventHeader.EventDescriptor.Opcode)
         {
             EtwProviderKind::FileIo
         } else {
             return;
         };
 
-        let user_data = if record.UserDataLength == 0 {
-            Vec::new()
+        let raw_slice = if record.UserDataLength == 0 {
+            &[][..]
         } else {
             match unsafe {
                 (record.UserData as *const u8)
                     .as_ref()
                     .map(|ptr| std::slice::from_raw_parts(ptr, record.UserDataLength as usize))
             } {
-                Some(slice) => slice.to_vec(),
+                Some(slice) => slice,
                 None => {
                     match provider {
                         EtwProviderKind::Process => {
@@ -635,6 +688,31 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             }
         };
 
+        let opcode = record.EventHeader.EventDescriptor.Opcode;
+        let version = record.EventHeader.EventDescriptor.Version;
+        let tracked_irp = if provider == EtwProviderKind::FileIo {
+            let pointer_size = event_pointer_size(record.EventHeader.Flags);
+            if !should_capture_file_io_payload_in_callback(opcode, version, pointer_size, raw_slice)
+            {
+                return;
+            }
+            if opcode == fileio_opcode::OP_END {
+                let Some(irp_ptr) = peek_file_irp_ptr(opcode, version, pointer_size, raw_slice)
+                else {
+                    return;
+                };
+                if !state.take_active_file_irp(irp_ptr) {
+                    return;
+                }
+                None
+            } else {
+                peek_file_irp_ptr(opcode, version, pointer_size, raw_slice).filter(|&ptr| ptr != 0)
+            }
+        } else {
+            None
+        };
+
+        let user_data = raw_slice.to_vec();
         let event = RawEtwEvent {
             provider,
             sequence: state.sequence.fetch_add(1, Ordering::Relaxed),
@@ -642,8 +720,8 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             process_id: record.EventHeader.ProcessId,
             thread_id: record.EventHeader.ThreadId,
             event_id: record.EventHeader.EventDescriptor.Id,
-            version: record.EventHeader.EventDescriptor.Version,
-            opcode: record.EventHeader.EventDescriptor.Opcode,
+            version,
+            opcode,
             flags: record.EventHeader.Flags,
             user_data,
         };
@@ -655,7 +733,11 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
                 state.enqueue_network(event);
             }
             EtwProviderKind::FileIo => {
-                state.enqueue_file(event);
+                if state.enqueue_file(event)
+                    && let Some(irp_ptr) = tracked_irp
+                {
+                    state.record_active_file_irp(irp_ptr);
+                }
             }
         }
     }));
@@ -809,5 +891,25 @@ mod tests {
         assert!(status_sender.send(ERROR_ACCESS_DENIED).is_ok());
         assert_eq!(status_receiver.try_recv(), Ok(ERROR_ACCESS_DENIED));
         assert!(record_receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn callback_file_irp_filter_matches_recorded_irps_once_and_evicts_oldest_at_capacity() {
+        let mut filter = CallbackFileIrpFilter::new(2);
+        assert!(!filter.take_active_irp(0));
+        assert!(!filter.take_active_irp(0x10));
+
+        filter.record_active_irp(0);
+        filter.record_active_irp(0x10);
+        filter.record_active_irp(0x10); // duplicate does not consume extra slot
+        filter.record_active_irp(0x20);
+        assert_eq!(filter.order.len(), 2);
+
+        // Recording 0x30 evicts the oldest active IRP (0x10).
+        filter.record_active_irp(0x30);
+        assert!(!filter.take_active_irp(0x10));
+        assert!(filter.take_active_irp(0x20));
+        assert!(!filter.take_active_irp(0x20));
+        assert!(filter.take_active_irp(0x30));
     }
 }
