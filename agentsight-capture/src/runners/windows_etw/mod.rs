@@ -25,6 +25,7 @@ use payload::{
     parse_process_end, parse_process_start, parse_process_terminate,
 };
 use runtime::{EtwLossSnapshot, EtwProviderKind, EtwRuntime, RawEtwEvent, win32_error};
+pub use runtime::WindowsEtwSessionKind;
 use tracker::{IngestOutcome, PidAttribution, ProcessTracker};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, GetLastError, WIN32_ERROR,
@@ -58,6 +59,7 @@ const STOP_SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// network events) for a running root process and its descendants.
 pub struct WindowsEtwProcessRunner {
     root_pid: u32,
+    session_kind: WindowsEtwSessionKind,
     queue_capacity: usize,
     network_queue_capacity: usize,
     file_queue_capacity: usize,
@@ -72,6 +74,7 @@ impl WindowsEtwProcessRunner {
     pub fn new(root_pid: u32) -> Self {
         Self {
             root_pid,
+            session_kind: WindowsEtwSessionKind::Live,
             queue_capacity: DEFAULT_ETW_QUEUE_CAPACITY,
             network_queue_capacity: DEFAULT_ETW_NETWORK_QUEUE_CAPACITY,
             file_queue_capacity: DEFAULT_ETW_FILE_QUEUE_CAPACITY,
@@ -81,6 +84,11 @@ impl WindowsEtwProcessRunner {
             stop_signal: None,
             analyzers: Vec::new(),
         }
+    }
+
+    pub fn with_session_kind(mut self, session_kind: WindowsEtwSessionKind) -> Self {
+        self.session_kind = session_kind;
+        self
     }
 
     pub fn with_queue_capacity(mut self, queue_capacity: usize) -> Self {
@@ -141,7 +149,7 @@ impl Runner for WindowsEtwProcessRunner {
         } else {
             (None, None)
         };
-        let runtime = EtwRuntime::start(sender, network_sender, file_sender)?;
+        let runtime = EtwRuntime::start(self.session_kind, sender, network_sender, file_sender)?;
         let stream = WindowsEtwEventStream::new(
             receiver,
             network_receiver,
@@ -1406,6 +1414,7 @@ mod tests {
     #[test]
     fn command_lines_and_network_capture_are_opt_in() {
         let default_runner = WindowsEtwProcessRunner::new(100);
+        assert_eq!(default_runner.session_kind, WindowsEtwSessionKind::Live);
         assert!(!default_runner.include_command_line);
         assert!(!default_runner.include_network);
         assert!(!default_runner.include_file_io);
@@ -1419,11 +1428,13 @@ mod tests {
         );
 
         let configured = WindowsEtwProcessRunner::new(100)
+            .with_session_kind(WindowsEtwSessionKind::Record)
             .with_command_line(true)
             .with_network(true)
             .with_network_queue_capacity(512)
             .with_file_io(true)
             .with_file_queue_capacity(1024);
+        assert_eq!(configured.session_kind, WindowsEtwSessionKind::Record);
         assert!(configured.include_command_line);
         assert!(configured.include_network);
         assert!(configured.include_file_io);
