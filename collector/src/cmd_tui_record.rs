@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 eunomia-bpf org.
 
+#[cfg(not(target_os = "windows"))]
 use crate::binary_extractor::BinaryExtractor;
+#[cfg(not(target_os = "windows"))]
 use crate::cmd_trace::{TraceConfig, run_trace_silent_until_cancel};
+#[cfg(target_os = "windows")]
+use crate::analyzers::RedactionMode;
+#[cfg(target_os = "windows")]
+use crate::cmd_record_windows::{WindowsRecordRequest, run_windows_record_silent_until_cancel};
 use crate::output::AgentTopRow;
 use chrono::Local;
 use std::sync::{Arc, Mutex};
@@ -39,6 +45,7 @@ impl TuiRecordCommand {
         parts.join(" ")
     }
 
+    #[cfg(not(target_os = "windows"))]
     fn trace_config(&self, listen: &str) -> TraceConfig {
         TraceConfig {
             pid: Some(self.pid),
@@ -79,11 +86,13 @@ impl TuiRecordTask {
         }));
         let task_status = status.clone();
         let (cancel_tx, cancel_rx) = oneshot::channel();
+        #[cfg(not(target_os = "windows"))]
         if command.server {
             set_status(&status, |status| {
                 status.server_url = Some(default_server_url(&listen, command.server_port));
             });
         }
+        #[cfg(not(target_os = "windows"))]
         let handle = tokio::spawn(async move {
             let result = async {
                 let extractor = BinaryExtractor::new()
@@ -104,6 +113,47 @@ impl TuiRecordTask {
                         status.server_url = server_url;
                     }
                     status.message = "stopped".to_string();
+                    status.finished = true;
+                }),
+                Err(error) => set_status(&task_status, |status| {
+                    status.message = format!("error: {error}");
+                    status.finished = true;
+                }),
+            }
+        });
+
+        #[cfg(target_os = "windows")]
+        let handle = tokio::spawn(async move {
+            let ready_status = task_status.clone();
+            let req = WindowsRecordRequest {
+                pid: Some(command.pid),
+                comm: None,
+                binary_path: command.binary_path,
+                command: Vec::new(),
+                db_path: Some(command.db_path),
+                server: command.server,
+                server_listen: listen,
+                server_port: command.server_port,
+                content_redaction: RedactionMode::Preview,
+                quiet: true,
+            };
+            let result = run_windows_record_silent_until_cancel(req, cancel_rx, move |server_url| {
+                set_status(&ready_status, |status| {
+                    status.server_url = server_url;
+                    status.message = "recording".to_string();
+                });
+            })
+            .await;
+
+            match result {
+                Ok((server_url, diagnostics)) => set_status(&task_status, |status| {
+                    if server_url.is_some() {
+                        status.server_url = server_url;
+                    }
+                    status.message = diagnostics
+                        .issue_summary()
+                        .map(|issues| format!("stopped ({issues})"))
+                        .unwrap_or_else(|| "stopped".to_string());
                     status.finished = true;
                 }),
                 Err(error) => set_status(&task_status, |status| {
@@ -199,6 +249,7 @@ impl Drop for TuiRecordTask {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn default_server_url(listen: &str, port: u16) -> String {
     let listen = if listen.trim().is_empty() {
         crate::cmd_trace::DEFAULT_SERVER_LISTEN
