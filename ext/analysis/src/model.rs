@@ -247,7 +247,9 @@ impl AuditCounters {
             }
             "file" => {
                 self.file_events += 1;
-                if row.status.as_deref() == Some("failure") {
+                if row.status.as_deref() == Some("failure")
+                    && row.action.as_deref() != Some("open")
+                {
                     self.file_failures += 1;
                 }
                 if let Some(target) = &row.target {
