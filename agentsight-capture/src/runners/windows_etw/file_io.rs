@@ -617,6 +617,8 @@ fn is_routine_probe_miss(status: u32) -> bool {
             | 0xC000_003B // STATUS_OBJECT_PATH_SYNTAX_BAD
             | 0xC000_000F // STATUS_NO_SUCH_FILE
             | 0xC000_0103 // STATUS_NOT_A_DIRECTORY
+            | 0xC000_00BA // STATUS_FILE_IS_A_DIRECTORY
+            | 0xC000_0275 // STATUS_NOT_A_REPARSE_POINT
     )
 }
 
@@ -1958,7 +1960,7 @@ pub(super) mod tests {
         assert_eq!(write_done[0].outcome, FileIoOutcome::Success);
         assert_eq!(write_done[0].path.as_deref(), Some(r"C:\repo\existing.txt"));
 
-        // 3. Routine missing probe is filtered, real access denied failure is surfaced cleanly.
+        // 3. Routine missing/directory open probes are filtered, real access denied failure surfaces.
         let probe_miss = FileIoRecord::Create {
             irp_ptr: 0x103,
             file_object: 0,
@@ -1970,7 +1972,19 @@ pub(super) mod tests {
         };
         correlator.observe_request(3, 1_020, 200, Some("app.exe".into()), 2, fileio_opcode::CREATE, 3, 64, 0, probe_miss);
         assert!(correlator.observe_op_end(0x103, 0, 0xC000_0034, false).is_empty());
-        assert_eq!(correlator.stats().filtered_probe_misses, 1);
+
+        let dir_probe = FileIoRecord::Create {
+            irp_ptr: 0x106,
+            file_object: 0,
+            ttid: Some(1),
+            create_options: 0,
+            file_attributes: 0,
+            share_access: 1,
+            open_path: r"\Device\HarddiskVolume3\Windows\system32\catroot".to_string(),
+        };
+        correlator.observe_request(3, 1_021, 200, Some("app.exe".into()), 2, fileio_opcode::CREATE, 3, 64, 0, dir_probe);
+        assert!(correlator.observe_op_end(0x106, 0, 0xC000_00BA, false).is_empty());
+        assert_eq!(correlator.stats().filtered_probe_misses, 2);
 
         let denied_open = FileIoRecord::Create {
             irp_ptr: 0x104,
