@@ -26,6 +26,7 @@ mod cmd_exec;
 mod cmd_monitor;
 mod cmd_perf_live;
 mod cmd_perf_tui;
+mod cmd_record_windows;
 mod cmd_trace;
 mod cmd_tui_record;
 mod output;
@@ -41,15 +42,19 @@ use cli_db::{
     run_token_query,
 };
 use cmd_bind::run_bind;
-use cmd_exec::{default_session_db_path, print_session_summary, run_exec};
+#[cfg(not(target_os = "windows"))]
+use cmd_exec::{default_session_db_path, run_exec};
+use cmd_exec::print_session_summary;
 use cmd_monitor::{install_monitor_service, run_monitor};
 use cmd_perf_live::{run_live_top_query, start_live_capture};
 use cmd_perf_tui::run_live_top_tui;
-use cmd_trace::{
-    ContentRedactionArg, TraceConfig, convert_runner_error, run_trace, start_web_server_if_enabled,
-};
+#[cfg(not(target_os = "windows"))]
+use cmd_trace::{TraceConfig, run_trace};
+use cmd_trace::{ContentRedactionArg, convert_runner_error, start_web_server_if_enabled};
 use output::TopOptions;
-use output::{print_record_session_db_error, print_report_local_sessions_warning};
+#[cfg(not(target_os = "windows"))]
+use output::print_record_session_db_error;
+use output::print_report_local_sessions_warning;
 use server::container_bridge::run_stdio_bridge;
 use sources::session_db::{latest_session_db, run_db_list};
 
@@ -346,7 +351,7 @@ enum ReportCommands {
         /// SQLite database path (defaults to latest agentsight-*.db, then local agent sessions)
         #[arg(long)]
         db: Option<String>,
-        /// Audit type: llm, process, file
+        /// Audit type: llm, process, file, network
         #[arg(long)]
         audit_type: Option<String>,
         /// Maximum rows
@@ -499,6 +504,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             capture.stop().await;
             result?;
         }
+        #[cfg(target_os = "windows")]
+        Commands::Record {
+            comm,
+            pid,
+            binary_path,
+            db,
+            no_server,
+            server_port,
+            content_redaction,
+            command,
+        } => {
+            let recorded_db = cmd_record_windows::run_windows_record(
+                cmd_record_windows::WindowsRecordRequest {
+                    pid: *pid,
+                    comm: comm.clone(),
+                    binary_path: binary_path.clone(),
+                    command: command.clone(),
+                    db_path: configured_db_path(db),
+                    server: !*no_server,
+                    server_listen: cli.listen.clone(),
+                    server_port: *server_port,
+                    content_redaction: (*content_redaction).into(),
+                    quiet: false,
+                },
+            )
+            .await
+            .map_err(convert_runner_error)?;
+            if let Some(db) = recorded_db.as_deref() {
+                print_session_summary(db);
+            }
+        }
         _ => {
             let binary_extractor = BinaryExtractor::new().await?;
             run_with_extractor(&cli, &binary_extractor).await?;
@@ -613,6 +649,7 @@ async fn run_with_extractor(
     binary_extractor: &BinaryExtractor,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     match &cli.command {
+        #[cfg(not(target_os = "windows"))]
         Commands::Record {
             comm,
             pid,
