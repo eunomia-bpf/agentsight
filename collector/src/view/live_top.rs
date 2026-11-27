@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 eunomia-bpf org.
 
-use crate::model::{AuditCounters, AuditEventRow, SessionRow, Snapshot};
+use crate::model::{AuditCounters, AuditEventRow, SessionRow, Snapshot, TokenSummary};
 use crate::output::{AgentProcessRow, AgentTopOutput, AgentTopRow, TopOptions};
 use crate::sources::agent_native as agent_native_sessions;
 use crate::sources::proc::{self as procfs, ProcSnapshot as LiveSample};
@@ -10,6 +10,7 @@ use crate::view::session_process_match::{
     LiveProcessCandidate, SessionProcessMatch, SessionProcessMatcher, session_path_from_raw_path,
 };
 use crate::view::top::{recent_failures, sort_agent_rows, top_sections};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -324,6 +325,7 @@ impl LiveView {
             .filter_map(|row| row.pid.map(|pid| (pid, row)))
             .collect::<HashMap<_, _>>();
         let mut rows = Vec::new();
+        let mut matched_session_ids = HashSet::new();
 
         for session in &session_snapshot.sessions {
             let session_path = session_attr(session, "path").map(PathBuf::from);
@@ -335,6 +337,7 @@ impl LiveView {
             if options.pid.is_some() && live.is_none() {
                 continue;
             }
+            matched_session_ids.insert(session.id.clone());
             let plan = session
                 .attributes
                 .get("plan")
@@ -453,7 +456,9 @@ impl LiveView {
             apply_live_capture(&mut rows, sample, capture, &children);
         }
 
-        let local_summary = &session_snapshot.summary;
+        let scoped_session_snapshot =
+            scope_session_snapshot(session_snapshot, options, &matched_session_ids);
+        let local_summary = &scoped_session_snapshot.summary;
         let capture_summary = capture.map(|capture| &capture.snapshot.summary);
         let local_has_counters = local_summary.view_events > 0
             || local_summary.llm_calls > 0
@@ -543,7 +548,11 @@ impl LiveView {
             }
         }
 
-        let mut sections = top_sections(session_snapshot, rows.len().max(10), &options.view);
+        let mut sections = top_sections(
+            &scoped_session_snapshot,
+            rows.len().max(10),
+            &options.view,
+        );
         if let Some(captured_sections) = capture
             .filter(|capture| capture.stale_root_pid(sample).is_none())
             .map(|capture| top_sections(&capture.snapshot, rows.len().max(10), &options.view))
@@ -580,7 +589,7 @@ impl LiveView {
                 sections.insert(0, ("Processes", "tree", proc_counts));
             }
         }
-        let mut failures = recent_failures(session_snapshot, 5);
+        let mut failures = recent_failures(&scoped_session_snapshot, 5);
         if let Some(captured_failures) = capture
             .filter(|capture| capture.stale_root_pid(sample).is_none())
             .map(|capture| recent_failures(&capture.snapshot, 5))
@@ -607,6 +616,79 @@ impl LiveView {
             notes,
         }
     }
+}
+
+fn scope_session_snapshot<'a>(
+    snapshot: &'a Snapshot,
+    options: &TopOptions,
+    matched_session_ids: &HashSet<String>,
+) -> Cow<'a, Snapshot> {
+    if options.pid.is_none() {
+        return Cow::Borrowed(snapshot);
+    }
+    if matched_session_ids.is_empty() {
+        return Cow::Owned(Snapshot::empty(&snapshot.summary.source));
+    }
+
+    let sessions: Vec<_> = snapshot
+        .sessions
+        .iter()
+        .filter(|session| matched_session_ids.contains(&session.id))
+        .cloned()
+        .collect();
+    let tool_calls: Vec<_> = snapshot
+        .tool_calls
+        .iter()
+        .filter(|tool| {
+            tool.session_id
+                .as_deref()
+                .is_some_and(|id| matched_session_ids.contains(id))
+        })
+        .cloned()
+        .collect();
+
+    let mut by_model: BTreeMap<String, TokenSummary> = BTreeMap::new();
+    let mut input_tokens = 0i64;
+    let mut output_tokens = 0i64;
+    let mut total_tokens = 0i64;
+    for session in &sessions {
+        input_tokens += session.input_tokens;
+        output_tokens += session.output_tokens;
+        total_tokens += session.total_tokens;
+        if session.total_tokens > 0 || session.input_tokens > 0 || session.output_tokens > 0 {
+            let group = session
+                .model
+                .as_deref()
+                .filter(|model| !model.is_empty())
+                .unwrap_or("unknown")
+                .to_string();
+            let entry = by_model.entry(group.clone()).or_insert(TokenSummary {
+                group,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                total_tokens: 0,
+                calls: 0,
+                sessions: 0,
+            });
+            entry.input_tokens += session.input_tokens;
+            entry.output_tokens += session.output_tokens;
+            entry.total_tokens += session.total_tokens;
+            entry.sessions += 1;
+        }
+    }
+
+    let mut scoped = Snapshot::empty(&snapshot.summary.source);
+    scoped.summary.sessions = sessions.len() as i64;
+    scoped.summary.input_tokens = input_tokens;
+    scoped.summary.output_tokens = output_tokens;
+    scoped.summary.total_tokens = total_tokens;
+    scoped.summary.view_events = sessions.len() as i64 + tool_calls.len() as i64;
+    scoped.token_summary = by_model.into_values().collect();
+    scoped.tool_calls = tool_calls;
+    scoped.sessions = sessions;
+    Cow::Owned(scoped)
 }
 
 fn session_age_s(session: &SessionRow) -> Option<f64> {
@@ -823,7 +905,7 @@ fn observe_audit_counters(counters: &mut AuditCounters, row: &AuditEventRow) {
         }
         "file" => {
             counters.file_events += 1;
-            if row.status.as_deref() == Some("failure") {
+            if row.status.as_deref() == Some("failure") && row.action.as_deref() != Some("open") {
                 counters.file_failures += 1;
             }
             if let Some(target) = &row.target {
@@ -1050,6 +1132,98 @@ mod tests {
         assert_eq!(top.rows.len(), 1);
         assert_eq!(top.rows[0].pid, Some(1));
         assert_eq!(top.rows[0].trace, "proc");
+        assert_eq!(top.total_tokens, 0);
+        assert!(
+            top.sections
+                .iter()
+                .find(|(title, _, _)| *title == "Models")
+                .is_none_or(|(_, _, items)| items.is_empty())
+        );
+        assert!(
+            top.sections
+                .iter()
+                .find(|(title, _, _)| *title == "Tools")
+                .is_none_or(|(_, _, items)| items.is_empty())
+        );
+    }
+
+    #[test]
+    fn pid_filter_retains_bound_session_tokens_models_and_tools_while_excluding_unbound_ones() {
+        let (_temp_bound, bound_path) = agent_native_sessions::create_temp_session_path("codex");
+        let (_temp_other, other_path) = agent_native_sessions::create_temp_session_path("claude");
+        std::fs::create_dir_all(bound_path.parent().unwrap()).unwrap();
+        std::fs::write(&bound_path, "").unwrap();
+        let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+        let content = format!(
+            "{{\"timestamp\":\"{now_rfc3339}\",\"type\":\"turn_context\",\"payload\":{{\"cwd\":\"/bound-work\",\"model\":\"gpt-bound\"}}}}\n\
+             {{\"timestamp\":\"{now_rfc3339}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"input_tokens\":10,\"output_tokens\":20,\"total_tokens\":30}}}}}}}}\n\
+             {{\"timestamp\":\"{now_rfc3339}\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"BoundTool\",\"call_id\":\"call_1\",\"arguments\":\"{{}}\"}}}}\n"
+        );
+        let bound_session = agent_native_sessions::parse_content_for_test(
+            "codex",
+            &bound_path,
+            std::time::SystemTime::now(),
+            &content,
+        )
+        .unwrap();
+        let other_session = agent_native_sessions::parse_content_for_test(
+            "claude",
+            &other_path,
+            std::time::SystemTime::now(),
+            "{\"type\":\"result\",\"modelUsage\":{\"foreign-model\":{\"inputTokens\":1000,\"outputTokens\":2000}}}\n",
+        )
+        .unwrap();
+        let session_snapshot =
+            agent_native_sessions::materialized_view(&[bound_session, other_session])
+                .export_snapshot(SnapshotOptions { audit_limit: 10 });
+
+        let pid = std::process::id();
+        let options = TopOptions {
+            pid: Some(pid),
+            comm: None,
+            sort: "cpu".to_string(),
+            view: "all".to_string(),
+        };
+        let mut live_view = LiveView::default();
+        let bound_norm = agent_session::normalize_session_log_path(&bound_path);
+        let starttime_ticks = procfs::process_start_identity(pid).unwrap();
+        let start_ms = procfs::process_start_timestamp_ms(starttime_ticks).unwrap();
+        let capture = LiveCaptureSnapshot::new(
+            Snapshot {
+                audit_events: vec![audit_file(pid, start_ms + 1, &bound_norm)],
+                ..Snapshot::empty("capture")
+            },
+            0,
+        );
+        let sample = LiveSample {
+            procs: BTreeMap::from([(
+                pid,
+                ProcInfo {
+                    pid,
+                    comm: "codex".to_string(),
+                    command: "codex".to_string(),
+                    starttime_ticks,
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+
+        let top = live_view.build_top(&sample, Some(&capture), &session_snapshot, &options);
+        assert_eq!(top.rows.len(), 1);
+        assert_eq!(top.total_tokens, 30);
+        let models = top
+            .sections
+            .iter()
+            .find(|(title, _, _)| *title == "Models")
+            .unwrap();
+        assert_eq!(models.2, vec![("gpt-bound".to_string(), 30)]);
+        let tools = top
+            .sections
+            .iter()
+            .find(|(title, _, _)| *title == "Tools")
+            .unwrap();
+        assert_eq!(tools.2, vec![("BoundTool".to_string(), 1)]);
     }
 
     #[test]
