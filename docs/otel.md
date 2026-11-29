@@ -122,6 +122,27 @@ Per the GenAI agent/model span conventions:
 The span's start/end times come from the captured request and response
 timestamps, so latency is measured at the wire.
 
+### Tool calls
+
+Tool rows from the same recording are exported too:
+
+- A tool request the model made in a response (no end time) becomes a
+  `gen_ai.tool.call` event on that call's `chat` span.
+- An executed tool (with an end time, such as Claude Code's tool telemetry)
+  becomes an `execute_tool {gen_ai.tool.name}` INTERNAL span. When the row
+  belongs to a call, it is a child of that call's `chat` span in the same trace;
+  otherwise it goes to the session trace, or the recording trace without one.
+
+| Attribute | Source |
+|-----------|--------|
+| `gen_ai.operation.name` | `execute_tool` (spans only) |
+| `gen_ai.tool.name` / `gen_ai.tool.call.id` | tool row |
+| `process.pid` | process the tool row was observed in |
+| `gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` | **opt-in** via `--otel-capture-content`, redacted like the messages |
+
+The view's synthetic per-call conversation id is used only to find the call and
+is never exported as `gen_ai.conversation.id`.
+
 ## How it works
 
 ```
@@ -140,8 +161,7 @@ JSON still emit a span with the request attributes and HTTP status.
 
 - OTLP/**HTTP** only (the standard collector receiver). For a remote collector
   behind TLS, run a local collector and let it forward upstream.
-- Tool/workflow spans (`execute_tool`, `invoke_agent`, `invoke_workflow`,
-  `plan`) are not emitted yet; native transcript tools may be only aggregated
-  requests, and AgentSight-specific provenance stays in AgentSight rows.
+- Agent, workflow and plan spans (`invoke_agent`, `invoke_workflow`, `plan`)
+  are not emitted yet; AgentSight-specific provenance stays in AgentSight rows.
 - The GenAI conventions are still experimental; attribute names track the
   current spec.
