@@ -2,6 +2,7 @@
 // Copyright (c) 2026 eunomia-bpf org.
 
 use futures::stream::StreamExt;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::{
     Arc,
@@ -41,6 +42,7 @@ use agentsight_capture_core::runners::{
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const ETW_RECORD_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DECODE_ERROR_SAMPLES: usize = 8;
 
 #[cfg(target_os = "windows")]
 const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -110,6 +112,7 @@ pub(crate) fn validate_windows_record_request(
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct WindowsRecordDiagnostics {
     pub(crate) decode_errors: u64,
+    pub(crate) decode_error_samples: BTreeMap<String, u64>,
     pub(crate) queue_dropped_records: u64,
     pub(crate) network_queue_dropped_records: u64,
     pub(crate) file_queue_dropped_records: u64,
@@ -218,6 +221,12 @@ impl WindowsRecordDiagnostics {
         let diag_event = event.data.get("event").and_then(serde_json::Value::as_str);
         if diag_type == Some("runner_parse_error") || diag_event == Some("ETW_DECODE_ERROR") {
             self.decode_errors += 1;
+            let key = format_decode_error_sample(&event.data);
+            if self.decode_error_samples.contains_key(&key)
+                || self.decode_error_samples.len() < MAX_DECODE_ERROR_SAMPLES
+            {
+                *self.decode_error_samples.entry(key).or_default() += 1;
+            }
         }
         if diag_type == Some("runner_consumer_stopped") || diag_event == Some("ETW_CONSUMER_STOPPED")
         {
@@ -249,8 +258,20 @@ impl WindowsRecordDiagnostics {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(crate) fn issue_summary(&self) -> Option<String> {
         let mut issues = Vec::new();
+        if self.decode_errors > 0 {
+            if self.decode_error_samples.is_empty() {
+                issues.push(format!("decode errors: {}", self.decode_errors));
+            } else {
+                let samples = self
+                    .decode_error_samples
+                    .iter()
+                    .map(|(key, count)| format!("{key}({count})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                issues.push(format!("decode errors: {} [{}]", self.decode_errors, samples));
+            }
+        }
         for (label, value) in [
-            ("decode errors", self.decode_errors),
             ("queue drops", self.queue_dropped_records),
             ("network queue drops", self.network_queue_dropped_records),
             ("file queue drops", self.file_queue_dropped_records),
@@ -313,6 +334,30 @@ impl WindowsRecordDiagnostics {
     pub(crate) fn has_issues(&self) -> bool {
         self.issue_summary().is_some()
     }
+}
+
+fn format_decode_error_sample(data: &serde_json::Value) -> String {
+    let provider = data
+        .get("provider")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let reason = data
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let opcode = data
+        .get("opcode")
+        .and_then(serde_json::Value::as_u64)
+        .map_or_else(|| "?".to_string(), |v| v.to_string());
+    let version = data
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .map_or_else(|| "?".to_string(), |v| v.to_string());
+    let payload_len = data
+        .get("payload_len")
+        .and_then(serde_json::Value::as_u64)
+        .map_or_else(|| "?".to_string(), |v| v.to_string());
+    format!("{provider}:{reason}:op={opcode}:v={version}:len={payload_len}")
 }
 
 async fn wait_optional_cancel(cancel: &mut Option<oneshot::Receiver<()>>) {
@@ -852,7 +897,11 @@ mod tests {
             json!({
                 "type": "runner_parse_error",
                 "event": "ETW_DECODE_ERROR",
-                "reason": "decode_file_payload_failed"
+                "reason": "decode_file_payload_failed",
+                "provider": "FileIo",
+                "opcode": 68,
+                "version": 3,
+                "payload_len": 3
             }),
         ));
         diag.observe(&Event::new(
@@ -869,7 +918,7 @@ mod tests {
         ));
 
         let summary = diag.issue_summary().expect("expected diagnostics");
-        assert!(summary.contains("decode errors: 1"));
+        assert!(summary.contains("decode errors: 1 [FileIo:decode_file_payload_failed:op=68:v=3:len=3(1)]"));
         assert!(summary.contains("file queue drops: 3"));
         assert!(summary.contains("ETW events lost: 2"));
         assert!(summary.contains("tracker instances evicted: 1"));
@@ -1201,6 +1250,19 @@ mod tests {
         let _ = watcher.await;
 
         let (_, diagnostics) = result.expect("elevated Windows ETW record smoke failed");
+        let reopened = load_agentsight_view(Some(db_path.to_str().unwrap())).unwrap();
+        let summary = SessionSummary::from_view(&reopened).unwrap();
+        println!(
+            "SMOKE RECORD processes={:?} exits={:?} file_events={} file_actions={:?} file_outcomes={:?} net_events={} endpoints={:?} issues={:?}",
+            summary.processes,
+            summary.process_exits,
+            summary.file_access.events,
+            summary.file_access.actions,
+            summary.file_access.outcomes,
+            summary.network_events,
+            summary.endpoints,
+            diagnostics.issue_summary()
+        );
         assert!(
             !diagnostics.has_issues(),
             "unexpected capture diagnostics: {:?}",
@@ -1208,9 +1270,6 @@ mod tests {
         );
         assert!(diagnostics.consumer_stopped);
         assert!(!diagnostics.drain_timed_out);
-
-        let reopened = load_agentsight_view(Some(db_path.to_str().unwrap())).unwrap();
-        let summary = SessionSummary::from_view(&reopened).unwrap();
         assert!(
             !summary.processes.is_empty(),
             "expected recorded child EXECs, got {:?}",
