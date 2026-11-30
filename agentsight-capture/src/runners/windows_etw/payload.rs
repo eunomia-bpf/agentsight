@@ -24,6 +24,12 @@ pub(super) fn event_pointer_size(flags: u16) -> usize {
     }
 }
 
+pub(super) const EVENT_TRACE_TYPE_DEFUNCT: u8 = 39;
+
+pub(super) fn should_capture_process_in_callback(opcode: u8) -> bool {
+    opcode != EVENT_TRACE_TYPE_DEFUNCT
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EtwProcessPhase {
     Start,
@@ -31,6 +37,7 @@ pub(super) enum EtwProcessPhase {
     End,
     DCEnd,
     Terminate,
+    Defunct,
     Unknown,
 }
 
@@ -42,6 +49,7 @@ impl EtwProcessPhase {
             opcode if opcode == EVENT_TRACE_TYPE_END as u8 => Self::End,
             opcode if opcode == EVENT_TRACE_TYPE_DC_END as u8 => Self::DCEnd,
             opcode if opcode == EVENT_TRACE_TYPE_TERMINATE as u8 => Self::Terminate,
+            EVENT_TRACE_TYPE_DEFUNCT => Self::Defunct,
             _ => Self::Unknown,
         }
     }
@@ -51,7 +59,7 @@ impl EtwProcessPhase {
     }
 
     pub(super) fn is_existing(self) -> bool {
-        matches!(self, Self::DCStart | Self::DCEnd)
+        matches!(self, Self::DCStart | Self::DCEnd | Self::Defunct)
     }
 
     pub(super) fn as_str(self) -> &'static str {
@@ -61,6 +69,7 @@ impl EtwProcessPhase {
             Self::End => "End",
             Self::DCEnd => "DCEnd",
             Self::Terminate => "Terminate",
+            Self::Defunct => "Defunct",
             Self::Unknown => "Unknown",
         }
     }
@@ -72,6 +81,7 @@ impl EtwProcessPhase {
             Self::End => "EXIT",
             Self::DCEnd => "PROCESS_PRESENT_AT_STOP",
             Self::Terminate => "EXIT",
+            Self::Defunct => "PROCESS_DEFUNCT",
             Self::Unknown => "PROCESS_UNKNOWN",
         }
     }
@@ -590,5 +600,21 @@ mod tests {
         );
         assert_eq!(EtwProcessPhase::Terminate.event_name(), "EXIT");
         assert_eq!(EtwProcessPhase::Terminate.as_str(), "Terminate");
+    }
+
+    #[test]
+    fn defunct_opcode_is_recognized_and_filtered_in_callback() {
+        assert_eq!(
+            EtwProcessPhase::from_opcode(EVENT_TRACE_TYPE_DEFUNCT),
+            EtwProcessPhase::Defunct
+        );
+        assert_eq!(EtwProcessPhase::Defunct.as_str(), "Defunct");
+        assert_eq!(EtwProcessPhase::Defunct.event_name(), "PROCESS_DEFUNCT");
+        assert!(EtwProcessPhase::Defunct.is_existing());
+        assert!(!EtwProcessPhase::Defunct.is_start());
+        assert!(!should_capture_process_in_callback(EVENT_TRACE_TYPE_DEFUNCT));
+        assert!(should_capture_process_in_callback(
+            EVENT_TRACE_TYPE_START as u8
+        ));
     }
 }
