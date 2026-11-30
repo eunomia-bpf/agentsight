@@ -9,7 +9,7 @@ use super::file_io::{
 use super::network::{
     EtwNetworkProvider, TCPIP_PROVIDER_GUID, UDPIP_PROVIDER_GUID, should_capture_in_callback,
 };
-use super::payload::event_pointer_size;
+use super::payload::{event_pointer_size, should_capture_process_in_callback};
 use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -287,6 +287,7 @@ pub(super) struct EtwRuntime {
     properties: Box<EtwPropertiesBuffer>,
     trace_handle: PROCESSTRACE_HANDLE,
     consumer_thread: Option<std::thread::JoinHandle<()>>,
+    stop_thread: Option<std::thread::JoinHandle<(WIN32_ERROR, u64, u64, u64)>>,
     consumer_status: mpsc::UnboundedReceiver<WIN32_ERROR>,
     consumer_exit_status: Option<WIN32_ERROR>,
     native_events_lost: u64,
@@ -524,6 +525,7 @@ impl EtwRuntime {
             properties: buffer,
             trace_handle,
             consumer_thread: Some(consumer_thread),
+            stop_thread: None,
             consumer_status,
             consumer_exit_status: None,
             native_events_lost: 0,
@@ -537,7 +539,78 @@ impl EtwRuntime {
         })
     }
 
+    pub(super) fn request_stop(&mut self) {
+        if self.stopped || self.cleanup_started {
+            return;
+        }
+        self.cleanup_started = true;
+        let session_name = self.session_name.clone();
+        match std::thread::Builder::new()
+            .name("agentsight-etw-stop".to_string())
+            .spawn(move || {
+                let mut properties = stop_properties_for_name(&session_name);
+                let stop_status = stop_session(&mut properties, &session_name);
+                (
+                    stop_status,
+                    u64::from(properties.properties.EventsLost),
+                    u64::from(properties.properties.LogBuffersLost),
+                    u64::from(properties.properties.RealTimeBuffersLost),
+                )
+            }) {
+            Ok(handle) => {
+                self.stop_thread = Some(handle);
+            }
+            Err(err) => {
+                log::warn!("failed to spawn ETW stop thread: {err}; stopping synchronously");
+                let stop_status = stop_session(&mut self.properties, &self.session_name);
+                self.record_stop_result(
+                    stop_status,
+                    u64::from(self.properties.properties.EventsLost),
+                    u64::from(self.properties.properties.LogBuffersLost),
+                    u64::from(self.properties.properties.RealTimeBuffersLost),
+                );
+            }
+        }
+    }
+
+    fn record_stop_result(
+        &mut self,
+        stop_status: WIN32_ERROR,
+        events_lost: u64,
+        log_buffers_lost: u64,
+        realtime_buffers_lost: u64,
+    ) {
+        if stop_status == ERROR_SUCCESS {
+            self.native_events_lost = events_lost;
+            self.native_log_buffers_lost = log_buffers_lost;
+            self.native_realtime_buffers_lost = realtime_buffers_lost;
+        } else if stop_status != ERROR_CANCELLED {
+            self.state.stop_errors.fetch_add(1, Ordering::Relaxed);
+            let display_len = self.session_name.len().saturating_sub(1);
+            log::warn!(
+                "failed to stop Windows ETW session {:?}: {} (0x{stop_status:08X})",
+                String::from_utf16_lossy(&self.session_name[..display_len]),
+                stop_status
+            );
+        }
+    }
+
     pub(super) fn stop(&mut self) -> Option<WIN32_ERROR> {
+        if let Some(stop_thread) = self.stop_thread.take() {
+            match stop_thread.join() {
+                Ok((stop_status, events_lost, log_buffers_lost, realtime_buffers_lost)) => {
+                    self.record_stop_result(
+                        stop_status,
+                        events_lost,
+                        log_buffers_lost,
+                        realtime_buffers_lost,
+                    );
+                }
+                Err(_) => {
+                    self.state.stop_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         if self.stopped {
             if self.consumer_exit_status.is_none()
                 && let Ok(status) = self.consumer_status.try_recv()
@@ -549,16 +622,12 @@ impl EtwRuntime {
         if !self.cleanup_started {
             self.cleanup_started = true;
             let stop_status = stop_session(&mut self.properties, &self.session_name);
-            if stop_status == ERROR_SUCCESS {
-                self.capture_native_losses();
-            } else if stop_status != ERROR_CANCELLED {
-                self.state.stop_errors.fetch_add(1, Ordering::Relaxed);
-                log::warn!(
-                    "failed to stop Windows ETW session {:?}: {} (0x{stop_status:08X})",
-                    String::from_utf16_lossy(&self.session_name[..self.session_name.len() - 1]),
-                    stop_status
-                );
-            }
+            self.record_stop_result(
+                stop_status,
+                u64::from(self.properties.properties.EventsLost),
+                u64::from(self.properties.properties.LogBuffersLost),
+                u64::from(self.properties.properties.RealTimeBuffersLost),
+            );
         }
 
         // A successfully stopped real-time session should wake ProcessTrace.
@@ -619,7 +688,10 @@ impl EtwRuntime {
     }
 
     pub(super) fn loss_snapshot(&mut self) -> EtwLossSnapshot {
-        if !self.stopped && self.last_native_loss_query.elapsed() >= NATIVE_LOSS_QUERY_INTERVAL {
+        if !self.stopped
+            && !self.cleanup_started
+            && self.last_native_loss_query.elapsed() >= NATIVE_LOSS_QUERY_INTERVAL
+        {
             self.last_native_loss_query = Instant::now();
             let status = unsafe {
                 ControlTraceW(
@@ -666,6 +738,9 @@ impl EtwRuntime {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<WIN32_ERROR>> {
+        if let Some(status) = self.consumer_exit_status {
+            return Poll::Ready(Some(status));
+        }
         match self.consumer_status.poll_recv(cx) {
             Poll::Ready(Some(status)) => {
                 self.consumer_exit_status = Some(status);
@@ -674,12 +749,58 @@ impl EtwRuntime {
             other => other,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn dummy_for_test(
+        sender: mpsc::Sender<RawEtwEvent>,
+        network_sender: Option<mpsc::Sender<RawEtwEvent>>,
+        file_sender: Option<mpsc::Sender<RawEtwEvent>>,
+        consumer_status: mpsc::UnboundedReceiver<WIN32_ERROR>,
+    ) -> Self {
+        Self {
+            state: Arc::new(EtwCallbackState::new(
+                sender,
+                network_sender,
+                file_sender,
+                None,
+            )),
+            session_name: "AgentSight Test\0".encode_utf16().collect(),
+            properties: Box::<EtwPropertiesBuffer>::default(),
+            trace_handle: PROCESSTRACE_HANDLE { Value: 0 },
+            consumer_thread: None,
+            stop_thread: None,
+            consumer_status,
+            consumer_exit_status: None,
+            native_events_lost: 0,
+            native_log_buffers_lost: 0,
+            native_realtime_buffers_lost: 0,
+            native_query_errors: 0,
+            last_native_loss_query: Instant::now(),
+            cleanup_started: true,
+            trace_closed: true,
+            stopped: false,
+        }
+    }
 }
 
 impl Drop for EtwRuntime {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn stop_properties_for_name(name_utf16: &[u16]) -> Box<EtwPropertiesBuffer> {
+    let mut buffer = Box::<EtwPropertiesBuffer>::default();
+    buffer.properties.Wnode.BufferSize = size_of::<EtwPropertiesBuffer>() as u32;
+    buffer.properties.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+    let copy_len = name_utf16.len().min(buffer.logger_name.len());
+    buffer.logger_name[..copy_len].copy_from_slice(&name_utf16[..copy_len]);
+    if copy_len == buffer.logger_name.len()
+        && let Some(last) = buffer.logger_name.last_mut()
+    {
+        *last = 0;
+    }
+    buffer
 }
 
 fn stop_session(buffer: &mut EtwPropertiesBuffer, name: &[u16]) -> WIN32_ERROR {
@@ -752,7 +873,9 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             return;
         }
         state.notify_callback_active();
-        let provider = if guids_equal(&record.EventHeader.ProviderId, &PROCESS_PROVIDER_GUID) {
+        let provider = if guids_equal(&record.EventHeader.ProviderId, &PROCESS_PROVIDER_GUID)
+            && should_capture_process_in_callback(record.EventHeader.EventDescriptor.Opcode)
+        {
             EtwProviderKind::Process
         } else if state.network_sender.is_some()
             && guids_equal(&record.EventHeader.ProviderId, &TCPIP_PROVIDER_GUID)
@@ -1050,5 +1173,25 @@ mod tests {
         state.notify_callback_active();
         assert_eq!(ready_rx.try_recv(), Ok(StartupSignal::CallbackActive));
         assert!(ready_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stop_properties_for_name_sets_offsets_and_bounds_long_names() {
+        let short_name: Vec<u16> = "AgentSight Test\0".encode_utf16().collect();
+        let short_props = stop_properties_for_name(&short_name);
+        assert_eq!(
+            short_props.properties.Wnode.BufferSize,
+            size_of::<EtwPropertiesBuffer>() as u32
+        );
+        assert_eq!(
+            short_props.properties.LoggerNameOffset,
+            size_of::<EVENT_TRACE_PROPERTIES>() as u32
+        );
+        assert_eq!(&short_props.logger_name[..short_name.len()], &short_name[..]);
+
+        let oversized_name = vec![b'A' as u16; 200];
+        let oversized_props = stop_properties_for_name(&oversized_name);
+        assert_eq!(oversized_props.logger_name.last(), Some(&0));
+        assert_eq!(oversized_props.logger_name[0], b'A' as u16);
     }
 }
