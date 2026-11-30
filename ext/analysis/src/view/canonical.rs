@@ -342,6 +342,12 @@ fn build_summary(
             .or_else(|| data.get("filepath"))
             .and_then(|v| v.as_str())
             .map(|p| {
+                let target_suffix = data
+                    .get("target_path")
+                    .and_then(Value::as_str)
+                    .filter(|target| !target.is_empty() && *target != p)
+                    .map(|target| format!(" -> {target}"))
+                    .unwrap_or_default();
                 if let Some(outcome) = data.get("outcome").and_then(Value::as_str) {
                     let action = data
                         .get("action")
@@ -350,12 +356,12 @@ fn build_summary(
                     if outcome == "failure"
                         && let Some(nt_status) = data.get("nt_status").and_then(Value::as_str)
                     {
-                        format!("file {action} {p} (failure: {nt_status})")
+                        format!("file {action} {p}{target_suffix} (failure: {nt_status})")
                     } else {
-                        format!("file {action} {p} ({outcome})")
+                        format!("file {action} {p}{target_suffix} ({outcome})")
                     }
                 } else {
-                    format!("file {}", p)
+                    format!("file {p}{target_suffix}")
                 }
             }),
         EventKind::StdioMessage => data
@@ -458,6 +464,67 @@ mod tests {
         assert_eq!(
             fail_canonical.summary.as_deref(),
             Some(r"file open C:\repo\secret.txt (failure: 0xC0000022)")
+        );
+    }
+
+    #[test]
+    fn normalizes_file_rename_summary_with_target_path() {
+        let rename_ok = Event::new_with_timestamp(
+            1,
+            "process".to_string(),
+            42,
+            "app.exe".to_string(),
+            json!({
+                "event": "FILE_RENAME",
+                "action": "rename",
+                "outcome": "success",
+                "path": r"C:\repo\a.txt",
+                "target_path": r"C:\repo\b.txt",
+            }),
+        );
+        let ok_canonical = normalize_event(&rename_ok, "raw-rename-ok".to_string());
+        assert_eq!(
+            ok_canonical.summary.as_deref(),
+            Some(r"file rename C:\repo\a.txt -> C:\repo\b.txt (success)")
+        );
+
+        let rename_fail = Event::new_with_timestamp(
+            2,
+            "process".to_string(),
+            42,
+            "app.exe".to_string(),
+            json!({
+                "event": "FILE_RENAME",
+                "action": "rename",
+                "outcome": "failure",
+                "nt_status": "0xC0000035",
+                "path": r"C:\repo\a.txt",
+                "target_path": r"C:\repo\b.txt",
+            }),
+        );
+        let fail_canonical = normalize_event(&rename_fail, "raw-rename-fail".to_string());
+        assert_eq!(
+            fail_canonical.summary.as_deref(),
+            Some(r"file rename C:\repo\a.txt -> C:\repo\b.txt (failure: 0xC0000035)")
+        );
+
+        let rename_same = Event::new_with_timestamp(
+            3,
+            "process".to_string(),
+            42,
+            "app.exe".to_string(),
+            json!({
+                "event": "FILE_RENAME",
+                "action": "rename",
+                "outcome": "success",
+                "path": r"C:\repo\a.txt",
+                "target_path": r"C:\repo\a.txt",
+            }),
+        );
+        let same_canonical = normalize_event(&rename_same, "raw-rename-same".to_string());
+        assert_eq!(
+            same_canonical.summary.as_deref(),
+            Some(r"file rename C:\repo\a.txt (success)")
         );
     }
 }
