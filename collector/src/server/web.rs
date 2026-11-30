@@ -1107,6 +1107,7 @@ mod tests {
         use crate::model::{AuditEventRow, SnapshotSummary};
 
         let snapshot = Snapshot {
+            sandboxes: vec![],
             schema_version: 1,
             generated_at: "test".into(),
             summary: SnapshotSummary::empty("test"),
@@ -1115,6 +1116,7 @@ mod tests {
             process_nodes: vec![],
             audit_events: vec![
                 AuditEventRow {
+                    sandbox_id: None,
                     id: "f1".into(),
                     timestamp_ms: 1_000,
                     audit_type: "file".into(),
@@ -1130,6 +1132,7 @@ mod tests {
                     details: serde_json::json!({}),
                 },
                 AuditEventRow {
+                    sandbox_id: None,
                     id: "p1".into(),
                     timestamp_ms: 1_100,
                     audit_type: "process".into(),
@@ -1145,6 +1148,7 @@ mod tests {
                     details: serde_json::json!({}),
                 },
                 AuditEventRow {
+                    sandbox_id: None,
                     id: "f2".into(),
                     timestamp_ms: 1_200,
                     audit_type: "file".into(),
@@ -1175,6 +1179,7 @@ mod tests {
     fn nebula_empty_without_file_events() {
         use crate::model::SnapshotSummary;
         let snapshot = Snapshot {
+            sandboxes: vec![],
             schema_version: 1,
             generated_at: "test".into(),
             summary: SnapshotSummary::empty("test"),
