@@ -463,6 +463,11 @@ pub(crate) fn print_record_shutdown() {
     let _ = writeln!(stdout, "\n✓ Shutdown requested. Stopping target and monitoring.");
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn print_record_attach_shutdown() {
+    println!("\n✓ Shutdown requested. Stopping monitoring.");
+}
+
 pub(crate) fn print_record_session_summary(db_path: &str, summary: &SessionSummary) {
     let execs: usize = summary.processes.values().sum();
     println!();

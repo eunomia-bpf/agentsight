@@ -28,7 +28,7 @@ use crate::cmd_trace::{
 use crate::model::ResourceSampleRow;
 #[cfg(target_os = "windows")]
 use crate::output::{
-    print_record_attribution_session, print_record_header, print_record_shutdown,
+    print_record_attach_shutdown, print_record_attribution_session, print_record_header,
     print_record_web_ui, separator_line,
 };
 #[cfg(target_os = "windows")]
@@ -382,7 +382,7 @@ async fn wait_optional_shutdown(
 
 #[cfg(target_os = "windows")]
 fn emit_shutdown_drain_notice() {
-    print_record_shutdown();
+    print_record_attach_shutdown();
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1191,36 +1191,73 @@ mod tests {
     }
 
     #[cfg(target_os = "windows")]
-    #[tokio::test]
-    #[ignore = "requires an elevated Windows terminal for ETW capture"]
-    async fn windows_etw_record_round_trip_smoke() {
-        let temp = tempfile::tempdir().expect("tempdir");
+    static ELEVATED_ETW_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+
+    #[cfg(target_os = "windows")]
+    async fn lock_elevated_etw_test() -> tokio::sync::MutexGuard<'static, ()> {
+        ELEVATED_ETW_TEST_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await
+    }
+
+    #[cfg(target_os = "windows")]
+    fn is_etw_session_active(session_kind: WindowsEtwSessionKind) -> bool {
+        std::process::Command::new("logman")
+            .args(["query", session_kind.session_name(), "-ets"])
+            .output()
+            .expect("invoke logman query -ets")
+            .status
+            .success()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn assert_etw_session_stopped(session_kind: WindowsEtwSessionKind) {
+        let output = std::process::Command::new("logman")
+            .args(["query", session_kind.session_name(), "-ets"])
+            .output()
+            .expect("invoke logman query -ets");
+        assert!(
+            !output.status.success(),
+            "ETW session {:?} remained active after stop: {}",
+            session_kind.session_name(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    fn spawn_smoke_helper_and_watcher(
+        work_dir: &std::path::Path,
+        ready_file: &std::path::Path,
+        done_file: &std::path::Path,
+    ) -> (
+        std::process::Child,
+        oneshot::Receiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         std::fs::write(
-            temp.path().join("readonly_probe.txt"),
+            work_dir.join("readonly_probe.txt"),
             b"agentsight-record-readonly",
         )
         .expect("seed readonly probe");
-        let ready_file = temp.path().join("ready.flag");
-        let done_file = temp.path().join("done.flag");
-        let db_path = temp.path().join("smoke-record.db");
 
         let exe = std::env::current_exe().expect("current_exe");
-        let mut target = std::process::Command::new(exe)
+        let target = std::process::Command::new(exe)
             .args([
                 "--exact",
                 "cmd_record_windows::tests::windows_record_smoke_helper",
                 "--ignored",
             ])
             .env("AGENTSIGHT_WINDOWS_RECORD_SMOKE_ROLE", "root")
-            .env("AGENTSIGHT_WINDOWS_RECORD_SMOKE_DIR", temp.path())
-            .env("AGENTSIGHT_WINDOWS_RECORD_SMOKE_READY", &ready_file)
-            .env("AGENTSIGHT_WINDOWS_RECORD_SMOKE_DONE", &done_file)
+            .env("AGENTSIGHT_WINDOWS_RECORD_SMOKE_DIR", work_dir)
+            .env("AGENTSIGHT_WINDOWS_RECORD_SMOKE_READY", ready_file)
+            .env("AGENTSIGHT_WINDOWS_RECORD_SMOKE_DONE", done_file)
             .spawn()
             .expect("spawn root target");
-        let root_pid = target.id();
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        let done_watch = done_file.clone();
+        let done_watch = done_file.to_path_buf();
         let watcher = tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             while !done_watch.exists() && tokio::time::Instant::now() < deadline {
@@ -1228,32 +1265,19 @@ mod tests {
             }
             let _ = cancel_tx.send(());
         });
+        (target, cancel_rx, watcher)
+    }
 
-        let ready_for_cb = ready_file.clone();
-        let req = WindowsRecordRequest {
-            pid: Some(root_pid),
-            comm: None,
-            binary_path: None,
-            command: Vec::new(),
-            db_path: Some(db_path.to_string_lossy().to_string()),
-            server: false,
-            server_listen: "127.0.0.1".to_string(),
-            server_port: 7395,
-            content_redaction: RedactionMode::Preview,
-            quiet: true,
-        };
-        let result = run_windows_record_silent_until_cancel(req, cancel_rx, move |_| {
-            std::fs::write(&ready_for_cb, b"ready").expect("write ready marker");
-        })
-        .await;
-        let _ = target.wait();
-        let _ = watcher.await;
-
-        let (_, diagnostics) = result.expect("elevated Windows ETW record smoke failed");
+    #[cfg(target_os = "windows")]
+    fn verify_recorded_smoke_db(
+        db_path: &std::path::Path,
+        diagnostics: &WindowsRecordDiagnostics,
+        label: &str,
+    ) {
         let reopened = load_agentsight_view(Some(db_path.to_str().unwrap())).unwrap();
         let summary = SessionSummary::from_view(&reopened).unwrap();
         println!(
-            "SMOKE RECORD processes={:?} exits={:?} file_events={} file_actions={:?} file_outcomes={:?} net_events={} endpoints={:?} issues={:?}",
+            "{label} processes={:?} exits={:?} file_events={} file_actions={:?} file_outcomes={:?} net_events={} endpoints={:?} issues={:?}",
             summary.processes,
             summary.process_exits,
             summary.file_access.events,
@@ -1281,10 +1305,30 @@ mod tests {
         assert!(summary.file_access.actions.contains_key("write"));
         assert!(summary.file_access.actions.contains_key("rename"));
         assert!(summary.file_access.actions.contains_key("delete"));
+        assert_eq!(
+            summary.file_access.actions.get("supersede").copied().unwrap_or(0),
+            0,
+            "unexpected false supersede actions in {:?}",
+            summary.file_access.actions
+        );
         assert!(summary.file_access.outcomes.get("failure").copied().unwrap_or(0) >= 1);
         assert!(summary.network_events >= 2);
 
         let file_audits = reopened.audit_rows(Some("file"), 500);
+        assert!(
+            file_audits.iter().any(|row| {
+                row.action.as_deref() == Some("rename")
+                    && row.summary.as_deref().is_some_and(|summary| {
+                        summary.contains(" -> ") && summary.contains("renamed.txt (success)")
+                    })
+            }),
+            "expected canonical rename audit summary with -> target_path in {:?}",
+            file_audits
+                .iter()
+                .filter(|row| row.action.as_deref() == Some("rename"))
+                .map(|row| row.summary.as_deref())
+                .collect::<Vec<_>>()
+        );
         assert!(
             !file_audits.iter().any(|row| {
                 row.target
@@ -1295,5 +1339,130 @@ mod tests {
             }),
             "readonly_probe.txt must never be marked as a mutation"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[ignore = "requires an elevated Windows terminal for ETW capture"]
+    async fn windows_etw_record_round_trip_smoke() {
+        let _guard = lock_elevated_etw_test().await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ready_file = temp.path().join("ready.flag");
+        let done_file = temp.path().join("done.flag");
+        let db_path = temp.path().join("smoke-record.db");
+
+        let (mut target, cancel_rx, watcher) =
+            spawn_smoke_helper_and_watcher(temp.path(), &ready_file, &done_file);
+        let root_pid = target.id();
+
+        let ready_for_cb = ready_file.clone();
+        let req = WindowsRecordRequest {
+            pid: Some(root_pid),
+            comm: None,
+            binary_path: None,
+            command: Vec::new(),
+            db_path: Some(db_path.to_string_lossy().to_string()),
+            server: false,
+            server_listen: "127.0.0.1".to_string(),
+            server_port: 7395,
+            content_redaction: RedactionMode::Preview,
+            quiet: true,
+        };
+        let result = run_windows_record_silent_until_cancel(req, cancel_rx, move |_| {
+            std::fs::write(&ready_for_cb, b"ready").expect("write ready marker");
+        })
+        .await;
+        let _ = target.wait();
+        let _ = watcher.await;
+
+        assert_etw_session_stopped(WindowsEtwSessionKind::Record);
+        let (_, diagnostics) = result.expect("elevated Windows ETW record smoke failed");
+        verify_recorded_smoke_db(&db_path, &diagnostics, "SMOKE RECORD");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    #[ignore = "requires an elevated Windows terminal for ETW capture"]
+    async fn windows_etw_live_and_record_coexist_smoke() {
+        let _guard = lock_elevated_etw_test().await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let ready_file = temp.path().join("ready.flag");
+        let done_file = temp.path().join("done.flag");
+        let db_path = temp.path().join("coexist-record.db");
+
+        let (mut target, cancel_rx, watcher) =
+            spawn_smoke_helper_and_watcher(temp.path(), &ready_file, &done_file);
+        let root_pid = target.id();
+
+        let live_stop = Arc::new(AtomicBool::new(false));
+        let mut live_runner = WindowsEtwProcessRunner::new(root_pid)
+            .with_session_kind(WindowsEtwSessionKind::Live)
+            .with_network(true)
+            .with_file_io(true)
+            .with_stop_signal(Arc::clone(&live_stop));
+        let mut live_stream = live_runner.run().await.expect("start Live ETW runner");
+        let live_task = tokio::spawn(async move {
+            let mut live_diag = WindowsRecordDiagnostics::default();
+            let mut non_diag_events = 0_u64;
+            while let Some(event) = live_stream.next().await {
+                if let Some(error) = runner_error_from_event(&event) {
+                    return Err::<(u64, WindowsRecordDiagnostics), RunnerError>(error);
+                }
+                if event.source != "diagnostic" {
+                    non_diag_events += 1;
+                }
+                live_diag.observe(&event);
+            }
+            Ok((non_diag_events, live_diag))
+        });
+
+        let ready_for_cb = ready_file.clone();
+        let req = WindowsRecordRequest {
+            pid: Some(root_pid),
+            comm: None,
+            binary_path: None,
+            command: Vec::new(),
+            db_path: Some(db_path.to_string_lossy().to_string()),
+            server: false,
+            server_listen: "127.0.0.1".to_string(),
+            server_port: 7395,
+            content_redaction: RedactionMode::Preview,
+            quiet: true,
+        };
+        let record_result = run_windows_record_silent_until_cancel(req, cancel_rx, move |_| {
+            std::fs::write(&ready_for_cb, b"ready").expect("write ready marker");
+        })
+        .await;
+        let _ = target.wait();
+        let _ = watcher.await;
+
+        let record_stopped_first = !is_etw_session_active(WindowsEtwSessionKind::Record);
+        let live_stayed_active = is_etw_session_active(WindowsEtwSessionKind::Live);
+
+        live_stop.store(true, Ordering::Release);
+        let live_result = tokio::time::timeout(ETW_RECORD_STOP_TIMEOUT, live_task)
+            .await
+            .expect("timed out waiting for Live ETW stop")
+            .expect("join Live ETW task");
+
+        assert_etw_session_stopped(WindowsEtwSessionKind::Record);
+        assert_etw_session_stopped(WindowsEtwSessionKind::Live);
+        assert!(record_stopped_first, "Record ETW session stayed active after stop");
+        assert!(
+            live_stayed_active,
+            "Live ETW session stopped unexpectedly when Record stopped"
+        );
+
+        let (live_events, live_diag) = live_result.expect("Live ETW runner failed");
+        assert!(live_events >= 1, "expected Live ETW to observe workload events");
+        assert!(
+            !live_diag.has_issues(),
+            "unexpected Live ETW diagnostics: {:?}",
+            live_diag.issue_summary()
+        );
+        assert!(live_diag.consumer_stopped);
+
+        let (_, record_diag) = record_result.expect("concurrent Record ETW smoke failed");
+        verify_recorded_smoke_db(&db_path, &record_diag, "SMOKE COEXIST");
     }
 }
