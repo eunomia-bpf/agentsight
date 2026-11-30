@@ -16,7 +16,9 @@ use crate::event::Event;
 use crate::runners::common::runner_error_from_event;
 use crate::runners::{EventStream, RunnerError};
 use crate::sinks::sqlite::SqliteStore;
-use crate::view::{MaterializedView, SharedMaterializedView};
+#[cfg(any(target_os = "windows", test))]
+use crate::view::MaterializedView;
+use crate::view::SharedMaterializedView;
 
 #[cfg(target_os = "windows")]
 use crate::cmd_exec::default_session_db_path;
