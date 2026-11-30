@@ -13,7 +13,11 @@ pub(super) const FILEIO_PROVIDER_GUID: windows_sys::core::GUID =
 
 pub(super) const FILEIO_PROVIDER_GUID_STR: &str = "90cbdc39-4a3e-11d1-84f4-0000f80464e3";
 
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+
+const REQUESTED_FILE_SUPERSEDE: u32 = 0;
+const REQUESTED_FILE_OPEN: u32 = 1;
 
 const FILE_SUPERSEDED: u64 = 0;
 const FILE_OPENED: u64 = 1;
@@ -1314,12 +1318,28 @@ impl FileIoCorrelator {
                     if let Some(path) = &pending.path {
                         self.path_table.insert(pending.file_object, path.clone());
                     }
-                    let disposition = match extra_info {
-                        Some(FILE_SUPERSEDED) => Some("superseded"),
-                        Some(FILE_OVERWRITTEN) => Some("overwritten"),
-                        Some(FILE_CREATED) => Some("created"),
-                        Some(FILE_OPENED) => Some("opened"),
-                        _ => None,
+                    let requested_disposition = (pending.create_options >> 24) & 0xFF;
+                    let is_directory_open = (pending.create_options & FILE_DIRECTORY_FILE) != 0;
+                    let status_is_plain_success = op_end.is_some_and(|(_, nt_status)| nt_status == 0);
+                    let disposition = if !status_is_plain_success {
+                        None
+                    } else {
+                        match extra_info {
+                            Some(FILE_SUPERSEDED)
+                                if requested_disposition == REQUESTED_FILE_SUPERSEDE
+                                    && !is_directory_open =>
+                            {
+                                Some("superseded")
+                            }
+                            Some(FILE_OVERWRITTEN) if requested_disposition != REQUESTED_FILE_OPEN => {
+                                Some("overwritten")
+                            }
+                            Some(FILE_CREATED) if requested_disposition != REQUESTED_FILE_OPEN => {
+                                Some("created")
+                            }
+                            Some(FILE_OPENED) => Some("opened"),
+                            _ => None,
+                        }
                     };
                     if delete_on_close {
                         return Some(Self::finish_activity(
@@ -2292,5 +2312,125 @@ pub(super) mod tests {
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].event_name(), "FILE_DELETE");
         assert_eq!(evicted[0].outcome, FileIoOutcome::Unknown);
+    }
+
+    #[test]
+    fn create_disposition_filters_false_supersede_on_file_open_directories_and_reparse() {
+        let mut correlator = FileIoCorrelator::with_mapper(NtDevicePathMapper::from_pairs(vec![(
+            r"\Device\HarddiskVolume3".to_string(),
+            "C:".to_string(),
+        )]));
+
+        // 1. Requested FILE_OPEN (1 in high byte) with extra_info=0 must not be labeled supersede.
+        assert!(
+            correlator
+                .observe_request(
+                    1,
+                    1_000,
+                    200,
+                    Some("powershell.exe".into()),
+                    1,
+                    fileio_opcode::CREATE,
+                    3,
+                    0,
+                    0,
+                    FileIoRecord::Create {
+                        irp_ptr: 0x1001,
+                        file_object: 0x2001,
+                        ttid: Some(1),
+                        create_options: (1 << 24) | 0x20,
+                        file_attributes: 0x80,
+                        share_access: 7,
+                        open_path: r"\Device\HarddiskVolume3\Windows\System32\mod.psm1".to_string(),
+                    },
+                )
+                .is_empty()
+        );
+        assert!(correlator.observe_op_end(0x1001, FILE_SUPERSEDED, 0, false).is_empty());
+
+        // 2. Directory open (FILE_DIRECTORY_FILE) with extra_info=0 must not emit supersede.
+        assert!(
+            correlator
+                .observe_request(
+                    2,
+                    1_005,
+                    200,
+                    Some("powershell.exe".into()),
+                    1,
+                    fileio_opcode::CREATE,
+                    3,
+                    0,
+                    0,
+                    FileIoRecord::Create {
+                        irp_ptr: 0x1002,
+                        file_object: 0x2002,
+                        ttid: Some(1),
+                        create_options: FILE_DIRECTORY_FILE,
+                        file_attributes: 0x10,
+                        share_access: 7,
+                        open_path: r"\Device\HarddiskVolume3\Windows\System32".to_string(),
+                    },
+                )
+                .is_empty()
+        );
+        assert!(correlator.observe_op_end(0x1002, FILE_SUPERSEDED, 0, false).is_empty());
+
+        // 3. Non-zero informational NTSTATUS (STATUS_REPARSE = 0x00000104) with extra_info=0 must not emit supersede.
+        assert!(
+            correlator
+                .observe_request(
+                    3,
+                    1_010,
+                    200,
+                    Some("powershell.exe".into()),
+                    1,
+                    fileio_opcode::CREATE,
+                    3,
+                    0,
+                    0,
+                    FileIoRecord::Create {
+                        irp_ptr: 0x1003,
+                        file_object: 0x2003,
+                        ttid: Some(1),
+                        create_options: 0,
+                        file_attributes: 0x80,
+                        share_access: 7,
+                        open_path: r"\Device\HarddiskVolume3\Windows\System32\reparse.dat".to_string(),
+                    },
+                )
+                .is_empty()
+        );
+        assert!(correlator.observe_op_end(0x1003, FILE_SUPERSEDED, 0x0000_0104, false).is_empty());
+
+        // 4. Genuine FILE_SUPERSEDE (0 in high byte, non-directory, NTSTATUS=0) emits supersede.
+        assert!(
+            correlator
+                .observe_request(
+                    4,
+                    1_015,
+                    200,
+                    Some("powershell.exe".into()),
+                    1,
+                    fileio_opcode::CREATE,
+                    3,
+                    0,
+                    0,
+                    FileIoRecord::Create {
+                        irp_ptr: 0x1004,
+                        file_object: 0x2004,
+                        ttid: Some(1),
+                        create_options: 0x20,
+                        file_attributes: 0x80,
+                        share_access: 7,
+                        open_path: r"\Device\HarddiskVolume3\repo\replaced.txt".to_string(),
+                    },
+                )
+                .is_empty()
+        );
+        let superseded = correlator.observe_op_end(0x1004, FILE_SUPERSEDED, 0, false);
+        assert_eq!(superseded.len(), 1);
+        assert_eq!(superseded[0].action_name(), "supersede");
+        assert_eq!(superseded[0].create_disposition, Some("superseded"));
+        assert_eq!(superseded[0].path.as_deref(), Some(r"C:\repo\replaced.txt"));
     }
 }
