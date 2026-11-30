@@ -1176,6 +1176,7 @@ mod tests {
     fn live_capture_snapshot_counts_events_by_pid() {
         let snapshot = Snapshot {
             audit_events: vec![crate::model::AuditEventRow {
+                sandbox_id: None,
                 id: "a".to_string(),
                 timestamp_ms: 1,
                 audit_type: "file".to_string(),
@@ -1219,6 +1220,7 @@ mod tests {
             Snapshot {
                 audit_events: vec![
                     crate::model::AuditEventRow {
+                        sandbox_id: None,
                         id: "exec-child".to_string(),
                         timestamp_ms: 2,
                         audit_type: "process".to_string(),
@@ -1234,6 +1236,7 @@ mod tests {
                         confidence: Some(0.75),
                     },
                     crate::model::AuditEventRow {
+                        sandbox_id: None,
                         id: "exit-child".to_string(),
                         timestamp_ms: 3,
                         audit_type: "process".to_string(),
@@ -1291,6 +1294,7 @@ mod tests {
             Snapshot {
                 audit_events: vec![
                     crate::model::AuditEventRow {
+                        sandbox_id: None,
                         id: "present-root".to_string(),
                         timestamp_ms: 1,
                         audit_type: "process".to_string(),
@@ -1306,6 +1310,7 @@ mod tests {
                         confidence: Some(0.75),
                     },
                     crate::model::AuditEventRow {
+                        sandbox_id: None,
                         id: "exit-root".to_string(),
                         timestamp_ms: 2,
                         audit_type: "process".to_string(),
@@ -1321,6 +1326,7 @@ mod tests {
                         confidence: Some(0.75),
                     },
                     crate::model::AuditEventRow {
+                        sandbox_id: None,
                         id: "exec-child".to_string(),
                         timestamp_ms: 3,
                         audit_type: "process".to_string(),
@@ -1399,6 +1405,7 @@ mod tests {
         let capture = LiveCaptureSnapshot::with_backend(
             Snapshot {
                 audit_events: vec![crate::model::AuditEventRow {
+                    sandbox_id: None,
                     id: "exit-child".to_string(),
                     timestamp_ms: 3,
                     audit_type: "process".to_string(),
@@ -1471,6 +1478,7 @@ mod tests {
         let capture = LiveCaptureSnapshot::new(
             Snapshot {
                 audit_events: vec![crate::model::AuditEventRow {
+                    sandbox_id: None,
                     id: "net-1".to_string(),
                     timestamp_ms: 1,
                     audit_type: "network".to_string(),
@@ -1625,6 +1633,7 @@ mod tests {
         target: impl AsRef<std::path::Path>,
     ) -> crate::model::AuditEventRow {
         crate::model::AuditEventRow {
+            sandbox_id: None,
             id: format!("audit-{timestamp_ms}"),
             timestamp_ms,
             audit_type: "file".to_string(),
