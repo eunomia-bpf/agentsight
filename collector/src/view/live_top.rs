@@ -1973,6 +1973,7 @@ mod tests {
         let snapshot = Snapshot {
             audit_events: vec![
                 crate::model::AuditEventRow {
+                    sandbox_id: None,
                     id: "file-create".to_string(),
                     timestamp_ms: 2,
                     audit_type: "file".to_string(),
@@ -1991,6 +1992,7 @@ mod tests {
                     confidence: Some(0.75),
                 },
                 crate::model::AuditEventRow {
+                    sandbox_id: None,
                     id: "file-fail".to_string(),
                     timestamp_ms: 3,
                     audit_type: "file".to_string(),
