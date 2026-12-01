@@ -759,8 +759,27 @@ fn guids_equal(left: &windows_sys::core::GUID, right: &windows_sys::core::GUID) 
 
 #[cfg(test)]
 mod tests {
+    use super::super::file_io::tests::{
+        build_info_v3_payload, build_name_payload, build_op_end_payload, build_rw_v3_payload,
+    };
     use super::*;
     use tokio::sync::mpsc;
+    use windows_sys::Win32::System::Diagnostics::Etw::EVENT_HEADER_FLAG_64_BIT_HEADER;
+
+    fn dispatch_test_file_io_record(state: &Arc<EtwCallbackState>, opcode: u8, payload: &mut [u8]) {
+        let mut record: EVENT_RECORD = unsafe { std::mem::zeroed() };
+        record.EventHeader.ProviderId = FILEIO_PROVIDER_GUID;
+        record.EventHeader.Flags = EVENT_HEADER_FLAG_64_BIT_HEADER as u16;
+        record.EventHeader.ProcessId = 200;
+        record.EventHeader.ThreadId = 1;
+        record.EventHeader.EventDescriptor.Id = u16::from(opcode);
+        record.EventHeader.EventDescriptor.Version = 3;
+        record.EventHeader.EventDescriptor.Opcode = opcode;
+        record.UserData = payload.as_mut_ptr().cast();
+        record.UserDataLength = payload.len() as u16;
+        record.UserContext = Arc::as_ptr(state).cast_mut().cast();
+        unsafe { etw_event_record_callback(&mut record) };
+    }
 
     #[test]
     fn invalid_trace_handle_matches_the_etw_sentinel() {
@@ -911,5 +930,100 @@ mod tests {
         assert!(filter.take_active_irp(0x20));
         assert!(!filter.take_active_irp(0x20));
         assert!(filter.take_active_irp(0x30));
+    }
+
+    #[tokio::test]
+    async fn callback_drops_reads_before_file_queue_and_retains_exact_writes_and_op_ends() {
+        let (proc_tx, _proc_rx) = mpsc::channel(2);
+        let (file_tx, mut file_rx) = mpsc::channel(8);
+        let state = Arc::new(EtwCallbackState::new(proc_tx, None, Some(file_tx)));
+
+        let write_irps = [0xA101_u64, 0xA102, 0xA103];
+        let mut write_idx = 0usize;
+
+        for idx in 0_u64..20 {
+            let read_irp = 0x1000 + idx;
+            let mut read_payload = build_rw_v3_payload(8, 0, read_irp, 0x5000, 0, 1, 4096, 0);
+            dispatch_test_file_io_record(&state, fileio_opcode::READ, &mut read_payload);
+            let mut read_end = build_op_end_payload(8, read_irp, 4096, 0);
+            dispatch_test_file_io_record(&state, fileio_opcode::OP_END, &mut read_end);
+
+            if matches!(idx, 2 | 10 | 17) {
+                let irp_ptr = write_irps[write_idx];
+                write_idx += 1;
+                let mut write_payload = build_rw_v3_payload(8, 0, irp_ptr, 0x5100, 0, 1, 64, 0);
+                dispatch_test_file_io_record(&state, fileio_opcode::WRITE, &mut write_payload);
+                let mut write_end = build_op_end_payload(8, irp_ptr, 64, 0);
+                dispatch_test_file_io_record(&state, fileio_opcode::OP_END, &mut write_end);
+            }
+        }
+        assert_eq!(write_idx, write_irps.len());
+
+        let mut rundown = build_name_payload(8, 0x5001, r"\Device\HarddiskVolume3\rundown.txt");
+        dispatch_test_file_io_record(&state, fileio_opcode::FILE_RUNDOWN, &mut rundown);
+        let mut query_info = build_info_v3_payload(8, 0xE001, 0x5000, 0, 0, 1, 5, None);
+        dispatch_test_file_io_record(&state, fileio_opcode::QUERY_INFO, &mut query_info);
+        let mut non_mutating_set_info =
+            build_info_v3_payload(8, 0xE002, 0x5000, 0, 0, 1, 14, None);
+        dispatch_test_file_io_record(&state, fileio_opcode::SET_INFO, &mut non_mutating_set_info);
+        let mut unmatched_op_end = build_op_end_payload(8, 0xDEAD, 0, 0);
+        dispatch_test_file_io_record(&state, fileio_opcode::OP_END, &mut unmatched_op_end);
+
+        let (_, _, file_drops, callback_errors, _) = state.loss_snapshot();
+        assert_eq!(file_drops, 0);
+        assert_eq!(callback_errors, 0);
+
+        let mut drained = Vec::new();
+        while let Ok(raw) = file_rx.try_recv() {
+            let ptr_size = event_pointer_size(raw.flags);
+            let irp = peek_file_irp_ptr(raw.opcode, raw.version, ptr_size, &raw.user_data);
+            drained.push((raw.opcode, irp));
+        }
+
+        assert_eq!(
+            drained,
+            vec![
+                (fileio_opcode::WRITE, Some(0xA101)),
+                (fileio_opcode::OP_END, Some(0xA101)),
+                (fileio_opcode::WRITE, Some(0xA102)),
+                (fileio_opcode::OP_END, Some(0xA102)),
+                (fileio_opcode::WRITE, Some(0xA103)),
+                (fileio_opcode::OP_END, Some(0xA103)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_file_queue_drop_counter_tracks_write_overflow_without_leaking_op_end() {
+        let (proc_tx, _proc_rx) = mpsc::channel(2);
+        let (file_tx, mut file_rx) = mpsc::channel(2);
+        let state = Arc::new(EtwCallbackState::new(proc_tx, None, Some(file_tx)));
+
+        for irp_ptr in [0xB101_u64, 0xB102, 0xB103] {
+            let mut payload = build_rw_v3_payload(8, 0, irp_ptr, 0x6000, 0, 1, 128, 0);
+            dispatch_test_file_io_record(&state, fileio_opcode::WRITE, &mut payload);
+        }
+
+        // Because 0xB103 overflowed the file queue, it was never recorded in active_file_irps,
+        // so its trailing OpEnd must be filtered before try_send and not inflate drop counts.
+        let mut overflow_op_end = build_op_end_payload(8, 0xB103, 128, 0);
+        dispatch_test_file_io_record(&state, fileio_opcode::OP_END, &mut overflow_op_end);
+
+        let (_, _, file_drops, callback_errors, _) = state.loss_snapshot();
+        assert_eq!(file_drops, 1);
+        assert_eq!(callback_errors, 0);
+
+        let mut retained_irps = Vec::new();
+        while let Ok(raw) = file_rx.try_recv() {
+            assert_eq!(raw.opcode, fileio_opcode::WRITE);
+            let ptr_size = event_pointer_size(raw.flags);
+            retained_irps.push(peek_file_irp_ptr(
+                raw.opcode,
+                raw.version,
+                ptr_size,
+                &raw.user_data,
+            ));
+        }
+        assert_eq!(retained_irps, vec![Some(0xB101), Some(0xB102)]);
     }
 }

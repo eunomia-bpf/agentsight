@@ -2236,4 +2236,297 @@ mod tests {
         assert_eq!(processor.pending_file_events.len(), 1);
         assert_eq!(processor.file_pending_evicted, 0);
     }
+
+    #[test]
+    fn callback_filtered_file_stream_pins_exact_write_count_and_queue_drop_counter() {
+        let mut processor = EtwEventProcessor::new(100, false);
+        processor.file_correlator = FileIoCorrelator::with_mapper(NtDevicePathMapper::from_pairs(
+            vec![(r"\Device\HarddiskVolume3".to_string(), "C:".to_string())],
+        ));
+        let clean_loss = EtwLossSnapshot::default();
+        processor.convert_process(raw_process_start(1, 900, 200, 100, 20, "codex.exe"), clean_loss);
+        processor.ready_events.clear();
+
+        let mut active_irps = std::collections::HashSet::new();
+        let mut feed_through_callback_gate =
+            |processor: &mut EtwEventProcessor, raw: RawEtwEvent, loss: EtwLossSnapshot| {
+                let ptr_size = super::payload::event_pointer_size(raw.flags);
+                if !super::file_io::should_capture_payload_in_callback(
+                    raw.opcode,
+                    raw.version,
+                    ptr_size,
+                    &raw.user_data,
+                ) {
+                    return;
+                }
+                if raw.opcode == fileio_opcode::OP_END {
+                    let Some(irp_ptr) = super::file_io::peek_file_irp_ptr(
+                        raw.opcode,
+                        raw.version,
+                        ptr_size,
+                        &raw.user_data,
+                    ) else {
+                        return;
+                    };
+                    if !active_irps.remove(&irp_ptr) {
+                        return;
+                    }
+                } else if let Some(irp_ptr) = super::file_io::peek_file_irp_ptr(
+                    raw.opcode,
+                    raw.version,
+                    ptr_size,
+                    &raw.user_data,
+                ) && irp_ptr != 0
+                {
+                    active_irps.insert(irp_ptr);
+                }
+                processor.convert_file(raw, loss);
+            };
+
+        let mut seq = 2_u64;
+        let mut ts_ms = 1_000_i64;
+        let mut next_meta = || {
+            let current = (seq, ts_ms);
+            seq += 1;
+            ts_ms += 5;
+            current
+        };
+
+        // Read-only probe + 5 READs + rundown + non-mutating SET_INFO: none should emit mutations.
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(
+                    8,
+                    0x2000,
+                    0x7000,
+                    1,
+                    0,
+                    0x80,
+                    1,
+                    r"\Device\HarddiskVolume3\repo\readonly_probe.txt",
+                ),
+            ),
+            clean_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(s, t, 0, fileio_opcode::OP_END, 3, build_op_end_payload(8, 0x2000, 1, 0)),
+            clean_loss,
+        );
+        for idx in 0_u64..5 {
+            let read_irp = 0x2010 + idx;
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    200,
+                    fileio_opcode::READ,
+                    3,
+                    build_rw_v3_payload(8, idx * 64, read_irp, 0x7000, 0, 1, 64, 0),
+                ),
+                clean_loss,
+            );
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(s, t, 0, fileio_opcode::OP_END, 3, build_op_end_payload(8, read_irp, 64, 0)),
+                clean_loss,
+            );
+        }
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::FILE_RUNDOWN,
+                3,
+                build_name_payload(8, 0x7001, r"\Device\HarddiskVolume3\repo\rundown.txt"),
+            ),
+            clean_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::SET_INFO,
+                3,
+                build_info_v3_payload(8, 0x2099, 0x7000, 0, 0, 1, 14, None),
+            ),
+            clean_loss,
+        );
+
+        // Known write probe count: 3 distinct created + written files.
+        let expected_write_paths = [
+            r"C:\repo\write_probe_1.txt",
+            r"C:\repo\write_probe_2.txt",
+            r"C:\repo\write_probe_3.txt",
+        ];
+        for (idx, file_name) in ["write_probe_1.txt", "write_probe_2.txt", "write_probe_3.txt"]
+            .into_iter()
+            .enumerate()
+        {
+            let create_irp = 0x3000 + (idx as u64) * 0x10;
+            let write_irp = create_irp + 1;
+            let file_obj = 0x8000 + idx as u64;
+            let nt_path = format!(r"\Device\HarddiskVolume3\repo\{file_name}");
+
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    200,
+                    fileio_opcode::CREATE,
+                    3,
+                    build_create_v3_payload(8, create_irp, file_obj, 1, 0, 0x80, 3, &nt_path),
+                ),
+                clean_loss,
+            );
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    0,
+                    fileio_opcode::OP_END,
+                    3,
+                    build_op_end_payload(8, create_irp, 2, 0),
+                ),
+                clean_loss,
+            );
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    200,
+                    fileio_opcode::WRITE,
+                    3,
+                    build_rw_v3_payload(8, 0, write_irp, file_obj, 0, 1, 32, 0),
+                ),
+                clean_loss,
+            );
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    0,
+                    fileio_opcode::OP_END,
+                    3,
+                    build_op_end_payload(8, write_irp, 32, 0),
+                ),
+                clean_loss,
+            );
+        }
+
+        let clean_events: Vec<_> = processor.ready_events.drain(..).collect();
+        let create_count = clean_events
+            .iter()
+            .filter(|ev| ev.data["event"] == "FILE_CREATE")
+            .count();
+        let write_paths: Vec<_> = clean_events
+            .iter()
+            .filter(|ev| ev.data["event"] == "FILE_WRITE")
+            .map(|ev| ev.data["path"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(create_count, 3);
+        assert_eq!(
+            write_paths,
+            expected_write_paths
+                .iter()
+                .map(|path| (*path).to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !clean_events.iter().any(|ev| {
+                ev.data["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("readonly_probe.txt"))
+            })
+        );
+        for ev in &clean_events {
+            assert_eq!(ev.data["capture"]["file_queue_dropped_records"], 0);
+        }
+
+        // Verify non-zero file queue drops from the runtime loss snapshot are surfaced accurately.
+        let drop_loss = EtwLossSnapshot {
+            file_queue_dropped_records: 2,
+            ..Default::default()
+        };
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(
+                    8,
+                    0x3040,
+                    0x8004,
+                    1,
+                    0,
+                    0x80,
+                    3,
+                    r"\Device\HarddiskVolume3\repo\write_probe_4.txt",
+                ),
+            ),
+            drop_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(s, t, 0, fileio_opcode::OP_END, 3, build_op_end_payload(8, 0x3040, 2, 0)),
+            drop_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::WRITE,
+                3,
+                build_rw_v3_payload(8, 0, 0x3041, 0x8004, 0, 1, 32, 0),
+            ),
+            drop_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(s, t, 0, fileio_opcode::OP_END, 3, build_op_end_payload(8, 0x3041, 32, 0)),
+            drop_loss,
+        );
+
+        let drop_events: Vec<_> = processor.ready_events.drain(..).collect();
+        let write4 = drop_events
+            .iter()
+            .find(|ev| ev.data["event"] == "FILE_WRITE")
+            .expect("expected 4th probe FILE_WRITE");
+        assert_eq!(write4.data["path"], r"C:\repo\write_probe_4.txt");
+        assert_eq!(write4.data["capture"]["file_queue_dropped_records"], 2);
+    }
 }
