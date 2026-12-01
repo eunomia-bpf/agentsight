@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 eunomia-bpf org.
 
-//! Attach-only Windows process lifecycle and TCP/UDP network capture through
-//! classic ETW system providers. The runner never launches or terminates its
-//! target.
+//! Attach-only Windows process lifecycle, file activity, and TCP/UDP network
+//! capture through classic ETW system providers. The runner never launches or
+//! terminates its target.
 
 use super::{EventStream, Runner, RunnerError};
 use crate::analyzers::Analyzer;
@@ -18,6 +18,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+use file_io::{CorrelatedFileActivity, FILEIO_PROVIDER_GUID_STR, FileIoCorrelator, FileIoRecord, parse_file_io_event};
 use network::{EtwNetworkOp, EtwNetworkProvider, NetworkEtwRecord, parse_network_event};
 use payload::{
     EtwProcessPhase, ProcessEtwRecord, event_pointer_size, filetime_to_unix_millis,
@@ -35,6 +36,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
+mod file_io;
 mod network;
 mod payload;
 mod runtime;
@@ -42,22 +44,26 @@ mod tracker;
 
 pub const DEFAULT_ETW_QUEUE_CAPACITY: usize = 8_192;
 pub const DEFAULT_ETW_NETWORK_QUEUE_CAPACITY: usize = 8_192;
+pub const DEFAULT_ETW_FILE_QUEUE_CAPACITY: usize = 32_768;
 const MAX_PENDING_ETW_EVENTS: usize = 4_096;
 const MAX_PENDING_NETWORK_EVENTS: usize = 2_048;
+const MAX_PENDING_FILE_EVENTS: usize = 2_048;
 const UDP_SEND_COALESCE_WINDOW_MS: u64 = 1_000;
 const MAX_UDP_THROTTLE_KEYS: usize = 2_048;
 const MAX_PROVISIONAL_TERMINATES: usize = 4_096;
 const MISSING_CONSUMER_STATUS: WIN32_ERROR = u32::MAX;
 const STOP_SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Captures process lifecycle events (and optionally TCP/UDP network events)
-/// for a running root process and its descendants.
+/// Captures process lifecycle events (and optionally file activity and TCP/UDP
+/// network events) for a running root process and its descendants.
 pub struct WindowsEtwProcessRunner {
     root_pid: u32,
     queue_capacity: usize,
     network_queue_capacity: usize,
+    file_queue_capacity: usize,
     include_command_line: bool,
     include_network: bool,
+    include_file_io: bool,
     stop_signal: Option<Arc<AtomicBool>>,
     analyzers: Vec<Box<dyn Analyzer>>,
 }
@@ -68,8 +74,10 @@ impl WindowsEtwProcessRunner {
             root_pid,
             queue_capacity: DEFAULT_ETW_QUEUE_CAPACITY,
             network_queue_capacity: DEFAULT_ETW_NETWORK_QUEUE_CAPACITY,
+            file_queue_capacity: DEFAULT_ETW_FILE_QUEUE_CAPACITY,
             include_command_line: false,
             include_network: false,
+            include_file_io: false,
             stop_signal: None,
             analyzers: Vec::new(),
         }
@@ -87,6 +95,16 @@ impl WindowsEtwProcessRunner {
 
     pub fn with_network_queue_capacity(mut self, queue_capacity: usize) -> Self {
         self.network_queue_capacity = queue_capacity.max(1);
+        self
+    }
+
+    pub fn with_file_io(mut self, include: bool) -> Self {
+        self.include_file_io = include;
+        self
+    }
+
+    pub fn with_file_queue_capacity(mut self, queue_capacity: usize) -> Self {
+        self.file_queue_capacity = queue_capacity.max(1);
         self
     }
 
@@ -117,10 +135,17 @@ impl Runner for WindowsEtwProcessRunner {
         } else {
             (None, None)
         };
-        let runtime = EtwRuntime::start(sender, network_sender)?;
+        let (file_sender, file_receiver) = if self.include_file_io {
+            let (tx, rx) = mpsc::channel(self.file_queue_capacity);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let runtime = EtwRuntime::start(sender, network_sender, file_sender)?;
         let stream = WindowsEtwEventStream::new(
             receiver,
             network_receiver,
+            file_receiver,
             runtime,
             self.root_pid,
             self.include_command_line,
@@ -253,9 +278,12 @@ struct EtwEventProcessor {
     ready_events: VecDeque<Event>,
     pending_events: VecDeque<RawEtwEvent>,
     pending_network_events: VecDeque<RawEtwEvent>,
+    pending_file_events: VecDeque<RawEtwEvent>,
     max_pending_events: usize,
     max_pending_network_events: usize,
+    max_pending_file_events: usize,
     udp_send_throttle: UdpSendThrottle,
+    file_correlator: FileIoCorrelator,
     provisional_terminates: ProvisionalTerminates,
     tracker: ProcessTracker,
     include_command_line: bool,
@@ -266,12 +294,16 @@ struct EtwEventProcessor {
     network_filtered_events: u64,
     network_pending_evicted: u64,
     network_ambiguous_pid_dropped: u64,
+    file_filtered_events: u64,
+    file_pending_evicted: u64,
+    file_ambiguous_pid_dropped: u64,
     queued_records_drained: u64,
 }
 
 struct WindowsEtwEventStream {
     receiver: mpsc::Receiver<RawEtwEvent>,
     network_receiver: Option<mpsc::Receiver<RawEtwEvent>>,
+    file_receiver: Option<mpsc::Receiver<RawEtwEvent>>,
     runtime: EtwRuntime,
     processor: EtwEventProcessor,
     stop_signal: Option<Arc<AtomicBool>>,
@@ -361,6 +393,7 @@ impl EtwEventProcessor {
             include_command_line,
             MAX_PENDING_ETW_EVENTS,
             MAX_PENDING_NETWORK_EVENTS,
+            MAX_PENDING_FILE_EVENTS,
         )
     }
 
@@ -369,17 +402,21 @@ impl EtwEventProcessor {
         include_command_line: bool,
         max_pending_events: usize,
         max_pending_network_events: usize,
+        max_pending_file_events: usize,
     ) -> Self {
         Self {
             ready_events: VecDeque::new(),
             pending_events: VecDeque::new(),
             pending_network_events: VecDeque::new(),
+            pending_file_events: VecDeque::new(),
             max_pending_events: max_pending_events.max(1),
             max_pending_network_events: max_pending_network_events.max(1),
+            max_pending_file_events: max_pending_file_events.max(1),
             udp_send_throttle: UdpSendThrottle::new(
                 UDP_SEND_COALESCE_WINDOW_MS,
                 MAX_UDP_THROTTLE_KEYS,
             ),
+            file_correlator: FileIoCorrelator::from_system(),
             provisional_terminates: ProvisionalTerminates::new(MAX_PROVISIONAL_TERMINATES),
             tracker: ProcessTracker::new(root_pid),
             include_command_line,
@@ -390,6 +427,9 @@ impl EtwEventProcessor {
             network_filtered_events: 0,
             network_pending_evicted: 0,
             network_ambiguous_pid_dropped: 0,
+            file_filtered_events: 0,
+            file_pending_evicted: 0,
+            file_ambiguous_pid_dropped: 0,
             queued_records_drained: 0,
         }
     }
@@ -405,11 +445,13 @@ impl EtwEventProcessor {
                 if topology_changed {
                     self.replay_pending_events(loss);
                     self.replay_pending_network_events(loss);
+                    self.replay_pending_file_events(loss);
                 }
             }
             ConvertOutcome::TopologyChanged => {
                 self.replay_pending_events(loss);
                 self.replay_pending_network_events(loss);
+                self.replay_pending_file_events(loss);
             }
             ConvertOutcome::Deferred => self.defer_process(raw),
             ConvertOutcome::Ignored => {}
@@ -422,6 +464,13 @@ impl EtwEventProcessor {
             ConvertOutcome::Event { event, .. } => self.ready_events.push_back(event),
             ConvertOutcome::Deferred => self.defer_network(raw),
             ConvertOutcome::TopologyChanged | ConvertOutcome::Ignored => {}
+        }
+    }
+
+    fn convert_file(&mut self, raw: RawEtwEvent, loss: EtwLossSnapshot) {
+        self.last_loss = loss;
+        if self.convert_file_once(&raw, false, loss) {
+            self.defer_file(raw);
         }
     }
 
@@ -517,7 +566,7 @@ impl EtwEventProcessor {
         let provider = match raw.provider {
             EtwProviderKind::TcpIp => EtwNetworkProvider::TcpIp,
             EtwProviderKind::UdpIp => EtwNetworkProvider::UdpIp,
-            EtwProviderKind::Process => return ConvertOutcome::Ignored,
+            EtwProviderKind::Process | EtwProviderKind::FileIo => return ConvertOutcome::Ignored,
         };
         let Some(timestamp) = filetime_to_unix_millis(raw.timestamp) else {
             return ConvertOutcome::Event {
@@ -561,11 +610,87 @@ impl EtwEventProcessor {
         }
     }
 
+    /// Returns `true` when the raw record should be deferred until process
+    /// topology resolves the originating PID or catches up with earlier requests.
+    fn convert_file_once(&mut self, raw: &RawEtwEvent, replay: bool, loss: EtwLossSnapshot) -> bool {
+        if raw.provider != EtwProviderKind::FileIo {
+            return false;
+        }
+        let Some(timestamp) = filetime_to_unix_millis(raw.timestamp) else {
+            let diag = self.diagnostic(raw, "invalid_event_timestamp", loss);
+            self.ready_events.push_back(diag);
+            return false;
+        };
+        let pointer_size = event_pointer_size(raw.flags);
+        let Some(record) = parse_file_io_event(raw.opcode, raw.version, pointer_size, &raw.user_data)
+        else {
+            let diag = self.diagnostic(raw, "decode_file_payload_failed", loss);
+            self.ready_events.push_back(diag);
+            return false;
+        };
+
+        match record {
+            FileIoRecord::Name { .. } | FileIoRecord::SimpleOp { .. } => {
+                self.file_correlator.observe_name_or_close(&record);
+                false
+            }
+            FileIoRecord::OpEnd {
+                irp_ptr,
+                extra_info,
+                nt_status,
+            } => {
+                let stash = !self.pending_file_events.is_empty();
+                let activities = self
+                    .file_correlator
+                    .observe_op_end(irp_ptr, extra_info, nt_status, stash);
+                for activity in activities {
+                    let event = self.file_event(&activity, loss);
+                    self.ready_events.push_back(event);
+                }
+                false
+            }
+            request_record => match self.tracker.attribute_pid(raw.process_id, Some(raw.timestamp)) {
+                PidAttribution::Member { instance_id, comm } => {
+                    let activities = self.file_correlator.observe_request(
+                        raw.sequence,
+                        timestamp,
+                        raw.process_id,
+                        comm,
+                        instance_id,
+                        raw.opcode,
+                        raw.version,
+                        raw.event_id,
+                        raw.flags,
+                        request_record,
+                    );
+                    for activity in activities {
+                        let event = self.file_event(&activity, loss);
+                        self.ready_events.push_back(event);
+                    }
+                    false
+                }
+                PidAttribution::Filtered => {
+                    if !replay {
+                        self.file_filtered_events += 1;
+                    }
+                    false
+                }
+                PidAttribution::Ambiguous => {
+                    self.file_ambiguous_pid_dropped += 1;
+                    false
+                }
+                PidAttribution::Unresolved => true,
+            },
+        }
+    }
+
     fn capture_json(&self, loss: EtwLossSnapshot) -> serde_json::Value {
         let tracker_stats = self.tracker.stats();
+        let file_stats = self.file_correlator.stats();
         serde_json::json!({
             "queue_dropped_records": loss.application_queue_dropped_records,
             "network_queue_dropped_records": loss.network_queue_dropped_records,
+            "file_queue_dropped_records": loss.file_queue_dropped_records,
             "callback_errors": loss.callback_errors,
             "stop_errors": loss.stop_errors,
             "etw_events_lost": loss.native_events_lost,
@@ -585,6 +710,14 @@ impl EtwEventProcessor {
             "network_ambiguous_pid_dropped": self.network_ambiguous_pid_dropped,
             "network_udp_throttled": self.udp_send_throttle.suppressed_count,
             "network_udp_throttle_evicted_keys": self.udp_send_throttle.evicted_keys,
+            "file_filtered_events": self.file_filtered_events,
+            "file_pending_evicted": self.file_pending_evicted,
+            "file_ambiguous_pid_dropped": self.file_ambiguous_pid_dropped,
+            "file_pending_irp_evicted": file_stats.pending_irp_evicted,
+            "file_path_cache_evicted": file_stats.path_cache_evicted,
+            "file_writes_throttled": file_stats.writes_throttled,
+            "file_write_throttle_evicted_keys": file_stats.write_throttle_evicted_keys,
+            "file_filtered_probe_misses": file_stats.filtered_probe_misses,
             "provisional_terminates_held": self.provisional_terminates.len(),
             "provisional_terminates_capacity_dropped":
                 self.provisional_terminates.capacity_dropped,
@@ -696,6 +829,78 @@ impl EtwEventProcessor {
         Event::new_with_timestamp(timestamp, "process".to_string(), record.pid, comm, data)
     }
 
+    fn file_event(&mut self, activity: &CorrelatedFileActivity, loss: EtwLossSnapshot) -> Event {
+        let comm = activity
+            .comm
+            .clone()
+            .unwrap_or_else(|| "process".to_string());
+        self.last_loss = loss;
+        let nt_status = activity.nt_status.map(|code| format!("0x{code:08X}"));
+
+        let mut etw_meta = serde_json::json!({
+            "provider": "FileIo",
+            "provider_guid": FILEIO_PROVIDER_GUID_STR,
+            "event_id": activity.event_id,
+            "version": activity.version,
+            "opcode": activity.opcode,
+            "header_flags": activity.header_flags,
+            "ttid": activity.ttid,
+            "irp_ptr": activity.irp_ptr,
+            "file_object": activity.file_object,
+            "file_key": activity.file_key,
+            "outcome": activity.outcome.as_str(),
+        });
+        if let Some(code) = activity.nt_status {
+            etw_meta["nt_status_code"] = code.into();
+            etw_meta["nt_status"] = format!("0x{code:08X}").into();
+        }
+        if let Some(disposition) = activity.create_disposition {
+            etw_meta["create_disposition"] = disposition.into();
+        }
+        if let Some(info_class) = activity.info_class {
+            etw_meta["info_class"] = info_class.into();
+        }
+        if let Some(io_flags) = activity.io_flags {
+            etw_meta["io_flags"] = io_flags.into();
+        }
+
+        let mut data = serde_json::json!({
+            "event": activity.event_name(),
+            "action": activity.action_name(),
+            "mutation": activity.mutation,
+            "outcome": activity.outcome.as_str(),
+            "status": activity.outcome.as_str(),
+            "pid": activity.pid,
+            "comm": comm,
+            "path": activity.path,
+            "target_path": activity.target_path,
+            "nt_status": nt_status,
+            "nt_status_code": activity.nt_status,
+            "create_disposition": activity.create_disposition,
+            "offset": activity.offset,
+            "size": activity.size,
+            "process_instance_id": activity.instance_id,
+            "capture_root_pid": self.tracker.root_pid(),
+            "etw": etw_meta,
+            "capture": self.capture_json(loss),
+        });
+        if let Some(obj) = data.as_object_mut() {
+            for key in ["target_path", "create_disposition", "offset", "size"] {
+                if obj.get(key).is_some_and(serde_json::Value::is_null) {
+                    obj.remove(key);
+                }
+            }
+        }
+
+        Event::new_with_timestamp(
+            activity.timestamp_ms,
+            "process".to_string(),
+            activity.pid,
+            comm,
+            data,
+        )
+    }
+
     fn defer_process(&mut self, raw: RawEtwEvent) {
         if self.pending_events.len() >= self.max_pending_events {
             self.pending_events.pop_front();
@@ -710,6 +915,14 @@ impl EtwEventProcessor {
             self.network_pending_evicted += 1;
         }
         self.pending_network_events.push_back(raw);
+    }
+
+    fn defer_file(&mut self, raw: RawEtwEvent) {
+        if self.pending_file_events.len() >= self.max_pending_file_events {
+            self.pending_file_events.pop_front();
+            self.file_pending_evicted += 1;
+        }
+        self.pending_file_events.push_back(raw);
     }
 
     fn replay_pending_events(&mut self, loss: EtwLossSnapshot) {
@@ -754,6 +967,29 @@ impl EtwEventProcessor {
         }
     }
 
+    fn replay_pending_file_events(&mut self, loss: EtwLossSnapshot) {
+        if self.pending_file_events.is_empty() {
+            self.file_correlator.clear_stashed_op_ends();
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_file_events);
+        for raw in pending {
+            if self.convert_file_once(&raw, true, loss) {
+                self.pending_file_events.push_back(raw);
+            }
+        }
+        if self.pending_file_events.is_empty() {
+            self.file_correlator.clear_stashed_op_ends();
+        }
+    }
+
+    fn flush_pending_file_requests(&mut self, loss: EtwLossSnapshot) {
+        for activity in self.file_correlator.flush_pending() {
+            let event = self.file_event(&activity, loss);
+            self.ready_events.push_back(event);
+        }
+    }
+
     fn flush_provisional_terminates(&mut self, loss: EtwLossSnapshot) {
         for terminate in self.provisional_terminates.take_sorted() {
             let event = self.process_event(
@@ -774,6 +1010,7 @@ impl EtwEventProcessor {
             EtwProviderKind::Process => "SystemTraceProvider",
             EtwProviderKind::TcpIp => "TcpIp",
             EtwProviderKind::UdpIp => "UdpIp",
+            EtwProviderKind::FileIo => "FileIo",
         };
         Event::new_with_timestamp(
             current_unix_millis(),
@@ -793,6 +1030,7 @@ impl EtwEventProcessor {
                 "payload_len": raw.user_data.len(),
                 "queue_dropped_records": loss.application_queue_dropped_records,
                 "network_queue_dropped_records": loss.network_queue_dropped_records,
+                "file_queue_dropped_records": loss.file_queue_dropped_records,
                 "callback_errors": loss.callback_errors,
                 "stop_errors": loss.stop_errors,
                 "etw_events_lost": loss.native_events_lost,
@@ -811,6 +1049,7 @@ impl EtwEventProcessor {
     ) -> Event {
         self.last_loss = loss;
         let tracker_stats = self.tracker.stats();
+        let file_stats = self.file_correlator.stats();
         let reason = if stop_requested {
             "stop_requested"
         } else {
@@ -830,12 +1069,22 @@ impl EtwEventProcessor {
                 "queued_records_drained": self.queued_records_drained,
                 "pending_records": self.pending_events.len() + self.provisional_terminates.len(),
                 "pending_network_records": self.pending_network_events.len(),
+                "pending_file_records": self.pending_file_events.len(),
+                "pending_file_irps": file_stats.pending_irps,
                 "pending_evicted": self.pending_evicted,
                 "network_filtered_events": self.network_filtered_events,
                 "network_pending_evicted": self.network_pending_evicted,
                 "network_ambiguous_pid_dropped": self.network_ambiguous_pid_dropped,
                 "network_udp_throttled": self.udp_send_throttle.suppressed_count,
                 "network_udp_throttle_evicted_keys": self.udp_send_throttle.evicted_keys,
+                "file_filtered_events": self.file_filtered_events,
+                "file_pending_evicted": self.file_pending_evicted,
+                "file_ambiguous_pid_dropped": self.file_ambiguous_pid_dropped,
+                "file_pending_irp_evicted": file_stats.pending_irp_evicted,
+                "file_path_cache_evicted": file_stats.path_cache_evicted,
+                "file_writes_throttled": file_stats.writes_throttled,
+                "file_write_throttle_evicted_keys": file_stats.write_throttle_evicted_keys,
+                "file_filtered_probe_misses": file_stats.filtered_probe_misses,
                 "provisional_terminates_held": self.provisional_terminates.len(),
                 "provisional_terminates_capacity_dropped":
                     self.provisional_terminates.capacity_dropped,
@@ -847,6 +1096,7 @@ impl EtwEventProcessor {
                     tracker_stats.evicted_member_instance_count,
                 "queue_dropped_records": loss.application_queue_dropped_records,
                 "network_queue_dropped_records": loss.network_queue_dropped_records,
+                "file_queue_dropped_records": loss.file_queue_dropped_records,
                 "callback_errors": loss.callback_errors,
                 "stop_errors": loss.stop_errors,
                 "etw_events_lost": loss.native_events_lost,
@@ -862,6 +1112,7 @@ impl WindowsEtwEventStream {
     fn new(
         receiver: mpsc::Receiver<RawEtwEvent>,
         network_receiver: Option<mpsc::Receiver<RawEtwEvent>>,
+        file_receiver: Option<mpsc::Receiver<RawEtwEvent>>,
         runtime: EtwRuntime,
         root_pid: u32,
         include_command_line: bool,
@@ -875,6 +1126,7 @@ impl WindowsEtwEventStream {
         Self {
             receiver,
             network_receiver,
+            file_receiver,
             runtime,
             processor: EtwEventProcessor::new(root_pid, include_command_line),
             stop_signal,
@@ -899,6 +1151,9 @@ impl WindowsEtwEventStream {
         if let Some(net_rx) = &mut self.network_receiver {
             net_rx.close();
         }
+        if let Some(file_rx) = &mut self.file_receiver {
+            file_rx.close();
+        }
 
         let loss = self.runtime.loss_snapshot();
         while let Ok(raw) = self.receiver.try_recv() {
@@ -911,6 +1166,13 @@ impl WindowsEtwEventStream {
                 self.processor.convert_network(raw, loss);
             }
         }
+        if let Some(file_rx) = &mut self.file_receiver {
+            while let Ok(raw) = file_rx.try_recv() {
+                self.processor.queued_records_drained += 1;
+                self.processor.convert_file(raw, loss);
+            }
+        }
+        self.processor.flush_pending_file_requests(loss);
         self.processor.flush_provisional_terminates(loss);
 
         let status = self.consumer_exit_status.unwrap_or(MISSING_CONSUMER_STATUS);
@@ -966,7 +1228,7 @@ impl futures::Stream for WindowsEtwEventStream {
             if let Some(stop_poll) = &mut this.stop_poll {
                 let _ = stop_poll.poll_tick(cx);
             }
-            // Drain process lifecycle events before network records so
+            // Drain process lifecycle events before network and file records so
             // ProcessTracker has the newest PID membership before attribution.
             let process_closed = match this.receiver.poll_recv(cx) {
                 Poll::Ready(Some(raw)) => {
@@ -989,6 +1251,18 @@ impl futures::Stream for WindowsEtwEventStream {
                 },
                 None => true,
             };
+            let file_closed = match this.file_receiver.as_mut() {
+                Some(file_rx) => match file_rx.poll_recv(cx) {
+                    Poll::Ready(Some(raw)) => {
+                        let loss = this.runtime.loss_snapshot();
+                        this.processor.convert_file(raw, loss);
+                        continue;
+                    }
+                    Poll::Ready(None) => true,
+                    Poll::Pending => false,
+                },
+                None => true,
+            };
             match this.runtime.poll_consumer_status(cx) {
                 Poll::Ready(Some(status)) => {
                     this.begin_runtime_stop(false, Some(status));
@@ -998,7 +1272,7 @@ impl futures::Stream for WindowsEtwEventStream {
                     this.begin_runtime_stop(false, None);
                     continue;
                 }
-                Poll::Pending if process_closed && network_closed => {
+                Poll::Pending if process_closed && network_closed && file_closed => {
                     this.begin_runtime_stop(false, None);
                     continue;
                 }
@@ -1023,6 +1297,11 @@ fn current_unix_millis() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::file_io::{NtDevicePathMapper, fileio_opcode};
+    use super::file_io::tests::{
+        build_create_v3_payload, build_info_v3_payload, build_name_payload, build_op_end_payload,
+        build_rw_v3_payload,
+    };
     use super::network::tcpip_opcode;
     use super::network::tests::{build_tcpip_v2_payload, build_udpip_v2_payload};
     use super::network::udpip_opcode;
@@ -1092,6 +1371,28 @@ mod tests {
         }
     }
 
+    fn raw_file_event(
+        seq: u64,
+        ts_ms: i64,
+        pid: u32,
+        opcode: u8,
+        version: u8,
+        user_data: Vec<u8>,
+    ) -> RawEtwEvent {
+        RawEtwEvent {
+            provider: EtwProviderKind::FileIo,
+            sequence: seq,
+            timestamp: WINDOWS_EPOCH_DELTA_100NS + ts_ms * 10_000,
+            process_id: pid,
+            thread_id: 1,
+            event_id: u16::from(opcode),
+            version,
+            opcode,
+            flags: EVENT_HEADER_FLAG_64_BIT_HEADER as u16,
+            user_data,
+        }
+    }
+
     #[test]
     fn target_zero_is_rejected_before_starting_etw() {
         assert!(validate_target_pid(0).is_err());
@@ -1107,18 +1408,27 @@ mod tests {
         let default_runner = WindowsEtwProcessRunner::new(100);
         assert!(!default_runner.include_command_line);
         assert!(!default_runner.include_network);
+        assert!(!default_runner.include_file_io);
         assert_eq!(
             default_runner.network_queue_capacity,
             DEFAULT_ETW_NETWORK_QUEUE_CAPACITY
+        );
+        assert_eq!(
+            default_runner.file_queue_capacity,
+            DEFAULT_ETW_FILE_QUEUE_CAPACITY
         );
 
         let configured = WindowsEtwProcessRunner::new(100)
             .with_command_line(true)
             .with_network(true)
-            .with_network_queue_capacity(512);
+            .with_network_queue_capacity(512)
+            .with_file_io(true)
+            .with_file_queue_capacity(1024);
         assert!(configured.include_command_line);
         assert!(configured.include_network);
+        assert!(configured.include_file_io);
         assert_eq!(configured.network_queue_capacity, 512);
+        assert_eq!(configured.file_queue_capacity, 1024);
     }
 
     #[test]
@@ -1346,7 +1656,7 @@ mod tests {
 
     #[test]
     fn bounded_pending_network_evictions_and_ambiguous_pids_are_counted_separately() {
-        let mut processor = EtwEventProcessor::with_pending_limits(100, false, 4, 2);
+        let mut processor = EtwEventProcessor::with_pending_limits(100, false, 4, 2, 2);
         let loss = EtwLossSnapshot::default();
 
         for (seq, port) in [(1, 8001), (2, 8002), (3, 8003)] {
@@ -1570,5 +1880,653 @@ mod tests {
         assert!(!throttle.last_emitted_ms.contains_key(&(0, ip, 53)));
         assert!(throttle.should_emit((0, ip, 53), 350));
         assert_eq!(throttle.evicted_keys, 2);
+    }
+
+    #[test]
+    fn converts_descendant_file_create_write_rename_delete_and_filters_read_only_open() {
+        let mut processor = EtwEventProcessor::new(100, false);
+        processor.file_correlator = FileIoCorrelator::with_mapper(NtDevicePathMapper::from_pairs(
+            vec![(r"\Device\HarddiskVolume3".to_string(), "C:".to_string())],
+        ));
+        let loss = EtwLossSnapshot::default();
+        processor.convert_process(raw_process_start(1, 900, 200, 100, 20, "codex.exe"), loss);
+        processor.ready_events.clear();
+
+        // 1. Read-only open does NOT emit a mutation event, but populates path cache.
+        processor.convert_file(
+            raw_file_event(
+                2,
+                1_000,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(
+                    8,
+                    0x1100,
+                    0x5000,
+                    1,
+                    0,
+                    0x80,
+                    1,
+                    r"\Device\HarddiskVolume3\repo\notes.md",
+                ),
+            ),
+            loss,
+        );
+        processor.convert_file(
+            raw_file_event(
+                3,
+                1_005,
+                0,
+                fileio_opcode::OP_END,
+                3,
+                build_op_end_payload(8, 0x1100, 1, 0),
+            ),
+            loss,
+        );
+        assert!(processor.ready_events.is_empty());
+
+        // 2. Write against the cached FileObject emits FILE_WRITE success.
+        processor.convert_file(
+            raw_file_event(
+                4,
+                1_010,
+                200,
+                fileio_opcode::WRITE,
+                3,
+                build_rw_v3_payload(8, 0, 0x1200, 0x5000, 0, 1, 64, 0),
+            ),
+            loss,
+        );
+        processor.convert_file(
+            raw_file_event(
+                5,
+                1_015,
+                0,
+                fileio_opcode::OP_END,
+                3,
+                build_op_end_payload(8, 0x1200, 64, 0),
+            ),
+            loss,
+        );
+        // 3. Create new file emits FILE_CREATE success.
+        processor.convert_file(
+            raw_file_event(
+                6,
+                1_020,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(
+                    8,
+                    0x1300,
+                    0x5100,
+                    1,
+                    0,
+                    0x80,
+                    3,
+                    r"\Device\HarddiskVolume3\repo\new.txt",
+                ),
+            ),
+            loss,
+        );
+        processor.convert_file(
+            raw_file_event(
+                7,
+                1_025,
+                0,
+                fileio_opcode::OP_END,
+                3,
+                build_op_end_payload(8, 0x1300, 2, 0),
+            ),
+            loss,
+        );
+        // 4. RenamePath and DeletePath resolve path & target_path and emit outcomes.
+        processor.convert_file(
+            raw_file_event(
+                8,
+                1_030,
+                200,
+                fileio_opcode::RENAME_PATH,
+                3,
+                build_info_v3_payload(
+                    8,
+                    0x1400,
+                    0x5100,
+                    0,
+                    0,
+                    1,
+                    65,
+                    Some(r"\Device\HarddiskVolume3\repo\moved.txt"),
+                ),
+            ),
+            loss,
+        );
+        processor.convert_file(
+            raw_file_event(
+                9,
+                1_035,
+                0,
+                fileio_opcode::OP_END,
+                3,
+                build_op_end_payload(8, 0x1400, 0, 0),
+            ),
+            loss,
+        );
+        processor.convert_file(
+            raw_file_event(
+                10,
+                1_040,
+                200,
+                fileio_opcode::DELETE_PATH,
+                3,
+                build_info_v3_payload(
+                    8,
+                    0x1500,
+                    0x5100,
+                    0,
+                    0,
+                    1,
+                    64,
+                    Some(r"\Device\HarddiskVolume3\repo\moved.txt"),
+                ),
+            ),
+            loss,
+        );
+        processor.convert_file(
+            raw_file_event(
+                11,
+                1_045,
+                0,
+                fileio_opcode::OP_END,
+                3,
+                build_op_end_payload(8, 0x1500, 0, 0xC000_0121),
+            ),
+            loss,
+        );
+
+        assert_eq!(processor.ready_events.len(), 4);
+        let write_ev = processor.ready_events.pop_front().unwrap();
+        assert_eq!(write_ev.data["event"], "FILE_WRITE");
+        assert_eq!(write_ev.data["action"], "write");
+        assert_eq!(write_ev.data["outcome"], "success");
+        assert_eq!(write_ev.data["mutation"], true);
+        assert_eq!(write_ev.data["path"], r"C:\repo\notes.md");
+
+        let create_ev = processor.ready_events.pop_front().unwrap();
+        assert_eq!(create_ev.data["event"], "FILE_CREATE");
+        assert_eq!(create_ev.data["action"], "create");
+        assert_eq!(create_ev.data["create_disposition"], "created");
+        assert_eq!(create_ev.data["path"], r"C:\repo\new.txt");
+
+        let rename_ev = processor.ready_events.pop_front().unwrap();
+        assert_eq!(rename_ev.data["event"], "FILE_RENAME");
+        assert_eq!(rename_ev.data["action"], "rename");
+        assert_eq!(rename_ev.data["path"], r"C:\repo\new.txt");
+        assert_eq!(rename_ev.data["target_path"], r"C:\repo\moved.txt");
+
+        let delete_ev = processor.ready_events.pop_front().unwrap();
+        assert_eq!(delete_ev.data["event"], "FILE_DELETE");
+        assert_eq!(delete_ev.data["action"], "delete");
+        assert_eq!(delete_ev.data["outcome"], "failure");
+        assert_eq!(delete_ev.data["nt_status"], "0xC0000121");
+        assert_eq!(delete_ev.data["path"], r"C:\repo\moved.txt");
+    }
+
+    #[test]
+    fn reordered_child_file_events_replay_after_start_and_flush_unknown_on_stop() {
+        let mut processor = EtwEventProcessor::new(100, false);
+        let loss = EtwLossSnapshot::default();
+
+        // Out-of-order: child 200 creates and writes a file + OpEnd before child Start.
+        processor.convert_file(
+            raw_file_event(
+                1,
+                1_000,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(8, 0x2001, 0x6000, 1, 0, 0x80, 3, r"C:\tmp\early.txt"),
+            ),
+            loss,
+        );
+        processor.convert_file(
+            raw_file_event(
+                2,
+                1_002,
+                0,
+                fileio_opcode::OP_END,
+                3,
+                build_op_end_payload(8, 0x2001, 2, 0),
+            ),
+            loss,
+        );
+        assert!(processor.ready_events.is_empty());
+        assert_eq!(processor.pending_file_events.len(), 1);
+
+        processor.convert_process(raw_process_start(3, 990, 200, 100, 20, "worker.exe"), loss);
+        assert!(processor.pending_file_events.is_empty());
+        assert_eq!(processor.ready_events.len(), 2);
+        let _ = processor.ready_events.pop_front().unwrap(); // EXEC
+        let created = processor.ready_events.pop_front().unwrap();
+        assert_eq!(created.data["event"], "FILE_CREATE");
+        assert_eq!(created.data["outcome"], "success");
+        assert_eq!(created.data["path"], r"C:\tmp\early.txt");
+
+        // Unrelated pre-existing non-member PID 999 write is filtered, not deferred.
+        let mut unrelated_dcstart = raw_process_start(4, 1_040, 999, 1, 99, "unrelated.exe");
+        unrelated_dcstart.opcode = 3; // DCStart
+        processor.convert_process(unrelated_dcstart, loss);
+        processor.convert_file(
+            raw_file_event(
+                5,
+                1_050,
+                999,
+                fileio_opcode::NAME,
+                3,
+                build_name_payload(8, 0x7000, r"C:\tmp\other.txt"),
+            ),
+            loss,
+        );
+        processor.convert_file(
+            raw_file_event(
+                6,
+                1_060,
+                999,
+                fileio_opcode::WRITE,
+                3,
+                build_rw_v3_payload(8, 0, 0x2002, 0x7000, 0, 1, 16, 0),
+            ),
+            loss,
+        );
+        assert_eq!(processor.file_filtered_events, 1);
+        assert!(processor.ready_events.is_empty());
+
+        // In-flight write for child 200 without OpEnd flushes as outcome="unknown".
+        processor.convert_file(
+            raw_file_event(
+                7,
+                1_100,
+                200,
+                fileio_opcode::WRITE,
+                3,
+                build_rw_v3_payload(8, 0, 0x2003, 0x6000, 0, 1, 32, 0),
+            ),
+            loss,
+        );
+        assert!(processor.ready_events.is_empty());
+        processor.flush_pending_file_requests(loss);
+        assert_eq!(processor.ready_events.len(), 1);
+        let unknown_write = processor.ready_events.pop_front().unwrap();
+        assert_eq!(unknown_write.data["event"], "FILE_WRITE");
+        assert_eq!(unknown_write.data["outcome"], "unknown");
+        assert!(unknown_write.data["nt_status"].is_null());
+        assert_eq!(unknown_write.data["path"], r"C:\tmp\early.txt");
+    }
+
+    #[test]
+    fn malformed_file_payload_emits_decode_error_diagnostic() {
+        let mut processor = EtwEventProcessor::new(100, false);
+        processor.convert_file(
+            raw_file_event(1, 1_000, 100, fileio_opcode::CREATE, 3, vec![1, 2, 3]),
+            EtwLossSnapshot::default(),
+        );
+        assert_eq!(processor.ready_events.len(), 1);
+        let diag = processor.ready_events.pop_front().unwrap();
+        assert_eq!(diag.source, "diagnostic");
+        assert_eq!(diag.data["event"], "ETW_DECODE_ERROR");
+        assert_eq!(diag.data["reason"], "decode_file_payload_failed");
+        assert_eq!(diag.data["provider"], "FileIo");
+    }
+
+    #[test]
+    fn sentinel_pid_and_system_closes_never_evict_pending_file_events() {
+        let mut processor = EtwEventProcessor::with_pending_limits(100, false, 4, 4, 2);
+        let loss = EtwLossSnapshot::default();
+
+        // 1. ETW no-context PID u32::MAX is filtered immediately, never deferred.
+        processor.convert_file(
+            raw_file_event(
+                1,
+                1_000,
+                u32::MAX,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(8, 0x100, 0x200, 1, 0, 0, 0, r"C:\Windows\System32\x.dll"),
+            ),
+            loss,
+        );
+        assert_eq!(processor.file_filtered_events, 1);
+        assert!(processor.pending_file_events.is_empty());
+
+        // 2. While an unresolved child request waits in pending_file_events, incoming
+        // system-wide CLOSE records never enter or evict pending_file_events.
+        processor.convert_file(
+            raw_file_event(
+                2,
+                1_005,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(8, 0x101, 0x201, 1, 0, 0x80, 3, r"C:\repo\pending.txt"),
+            ),
+            loss,
+        );
+        assert_eq!(processor.pending_file_events.len(), 1);
+
+        for (seq, file_obj) in [(3, 0x300), (4, 0x301), (5, 0x302), (6, 0x303)] {
+            processor.convert_file(
+                raw_file_event(
+                    seq,
+                    1_010 + seq as i64,
+                    u32::MAX,
+                    fileio_opcode::CLOSE,
+                    3,
+                    crate::runners::windows_etw::file_io::tests::build_simple_v3_payload(
+                        8,
+                        0x400 + seq,
+                        file_obj,
+                        0,
+                        1,
+                    ),
+                ),
+                loss,
+            );
+        }
+        assert_eq!(processor.pending_file_events.len(), 1);
+        assert_eq!(processor.file_pending_evicted, 0);
+    }
+
+    #[test]
+    fn callback_filtered_file_stream_pins_exact_write_count_and_queue_drop_counter() {
+        let mut processor = EtwEventProcessor::new(100, false);
+        processor.file_correlator = FileIoCorrelator::with_mapper(NtDevicePathMapper::from_pairs(
+            vec![(r"\Device\HarddiskVolume3".to_string(), "C:".to_string())],
+        ));
+        let clean_loss = EtwLossSnapshot::default();
+        processor.convert_process(raw_process_start(1, 900, 200, 100, 20, "codex.exe"), clean_loss);
+        processor.ready_events.clear();
+
+        let mut active_irps = std::collections::HashSet::new();
+        let mut feed_through_callback_gate =
+            |processor: &mut EtwEventProcessor, raw: RawEtwEvent, loss: EtwLossSnapshot| {
+                let ptr_size = super::payload::event_pointer_size(raw.flags);
+                if !super::file_io::should_capture_payload_in_callback(
+                    raw.opcode,
+                    raw.version,
+                    ptr_size,
+                    &raw.user_data,
+                ) {
+                    return;
+                }
+                if raw.opcode == fileio_opcode::OP_END {
+                    let Some(irp_ptr) = super::file_io::peek_file_irp_ptr(
+                        raw.opcode,
+                        raw.version,
+                        ptr_size,
+                        &raw.user_data,
+                    ) else {
+                        return;
+                    };
+                    if !active_irps.remove(&irp_ptr) {
+                        return;
+                    }
+                } else if let Some(irp_ptr) = super::file_io::peek_file_irp_ptr(
+                    raw.opcode,
+                    raw.version,
+                    ptr_size,
+                    &raw.user_data,
+                ) && irp_ptr != 0
+                {
+                    active_irps.insert(irp_ptr);
+                }
+                processor.convert_file(raw, loss);
+            };
+
+        let mut seq = 2_u64;
+        let mut ts_ms = 1_000_i64;
+        let mut next_meta = || {
+            let current = (seq, ts_ms);
+            seq += 1;
+            ts_ms += 5;
+            current
+        };
+
+        // Read-only probe + 5 READs + rundown + non-mutating SET_INFO: none should emit mutations.
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(
+                    8,
+                    0x2000,
+                    0x7000,
+                    1,
+                    0,
+                    0x80,
+                    1,
+                    r"\Device\HarddiskVolume3\repo\readonly_probe.txt",
+                ),
+            ),
+            clean_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(s, t, 0, fileio_opcode::OP_END, 3, build_op_end_payload(8, 0x2000, 1, 0)),
+            clean_loss,
+        );
+        for idx in 0_u64..5 {
+            let read_irp = 0x2010 + idx;
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    200,
+                    fileio_opcode::READ,
+                    3,
+                    build_rw_v3_payload(8, idx * 64, read_irp, 0x7000, 0, 1, 64, 0),
+                ),
+                clean_loss,
+            );
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(s, t, 0, fileio_opcode::OP_END, 3, build_op_end_payload(8, read_irp, 64, 0)),
+                clean_loss,
+            );
+        }
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::FILE_RUNDOWN,
+                3,
+                build_name_payload(8, 0x7001, r"\Device\HarddiskVolume3\repo\rundown.txt"),
+            ),
+            clean_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::SET_INFO,
+                3,
+                build_info_v3_payload(8, 0x2099, 0x7000, 0, 0, 1, 14, None),
+            ),
+            clean_loss,
+        );
+
+        // Known write probe count: 3 distinct created + written files.
+        let expected_write_paths = [
+            r"C:\repo\write_probe_1.txt",
+            r"C:\repo\write_probe_2.txt",
+            r"C:\repo\write_probe_3.txt",
+        ];
+        for (idx, file_name) in ["write_probe_1.txt", "write_probe_2.txt", "write_probe_3.txt"]
+            .into_iter()
+            .enumerate()
+        {
+            let create_irp = 0x3000 + (idx as u64) * 0x10;
+            let write_irp = create_irp + 1;
+            let file_obj = 0x8000 + idx as u64;
+            let nt_path = format!(r"\Device\HarddiskVolume3\repo\{file_name}");
+
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    200,
+                    fileio_opcode::CREATE,
+                    3,
+                    build_create_v3_payload(8, create_irp, file_obj, 1, 0, 0x80, 3, &nt_path),
+                ),
+                clean_loss,
+            );
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    0,
+                    fileio_opcode::OP_END,
+                    3,
+                    build_op_end_payload(8, create_irp, 2, 0),
+                ),
+                clean_loss,
+            );
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    200,
+                    fileio_opcode::WRITE,
+                    3,
+                    build_rw_v3_payload(8, 0, write_irp, file_obj, 0, 1, 32, 0),
+                ),
+                clean_loss,
+            );
+            let (s, t) = next_meta();
+            feed_through_callback_gate(
+                &mut processor,
+                raw_file_event(
+                    s,
+                    t,
+                    0,
+                    fileio_opcode::OP_END,
+                    3,
+                    build_op_end_payload(8, write_irp, 32, 0),
+                ),
+                clean_loss,
+            );
+        }
+
+        let clean_events: Vec<_> = processor.ready_events.drain(..).collect();
+        let create_count = clean_events
+            .iter()
+            .filter(|ev| ev.data["event"] == "FILE_CREATE")
+            .count();
+        let write_paths: Vec<_> = clean_events
+            .iter()
+            .filter(|ev| ev.data["event"] == "FILE_WRITE")
+            .map(|ev| ev.data["path"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(create_count, 3);
+        assert_eq!(
+            write_paths,
+            expected_write_paths
+                .iter()
+                .map(|path| (*path).to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !clean_events.iter().any(|ev| {
+                ev.data["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("readonly_probe.txt"))
+            })
+        );
+        for ev in &clean_events {
+            assert_eq!(ev.data["capture"]["file_queue_dropped_records"], 0);
+        }
+
+        // Verify non-zero file queue drops from the runtime loss snapshot are surfaced accurately.
+        let drop_loss = EtwLossSnapshot {
+            file_queue_dropped_records: 2,
+            ..Default::default()
+        };
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(
+                    8,
+                    0x3040,
+                    0x8004,
+                    1,
+                    0,
+                    0x80,
+                    3,
+                    r"\Device\HarddiskVolume3\repo\write_probe_4.txt",
+                ),
+            ),
+            drop_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(s, t, 0, fileio_opcode::OP_END, 3, build_op_end_payload(8, 0x3040, 2, 0)),
+            drop_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(
+                s,
+                t,
+                200,
+                fileio_opcode::WRITE,
+                3,
+                build_rw_v3_payload(8, 0, 0x3041, 0x8004, 0, 1, 32, 0),
+            ),
+            drop_loss,
+        );
+        let (s, t) = next_meta();
+        feed_through_callback_gate(
+            &mut processor,
+            raw_file_event(s, t, 0, fileio_opcode::OP_END, 3, build_op_end_payload(8, 0x3041, 32, 0)),
+            drop_loss,
+        );
+
+        let drop_events: Vec<_> = processor.ready_events.drain(..).collect();
+        let write4 = drop_events
+            .iter()
+            .find(|ev| ev.data["event"] == "FILE_WRITE")
+            .expect("expected 4th probe FILE_WRITE");
+        assert_eq!(write4.data["path"], r"C:\repo\write_probe_4.txt");
+        assert_eq!(write4.data["capture"]["file_queue_dropped_records"], 2);
     }
 }

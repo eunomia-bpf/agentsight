@@ -76,6 +76,11 @@ struct LiveCaptureState {
     etw_network_queue_dropped_records: u64,
     etw_network_pending_evicted: u64,
     etw_network_ambiguous_pid_dropped: u64,
+    etw_file_queue_dropped_records: u64,
+    etw_file_pending_evicted: u64,
+    etw_file_ambiguous_pid_dropped: u64,
+    etw_file_pending_irp_evicted: u64,
+    etw_file_path_cache_evicted: u64,
     etw_provisional_capacity_dropped: u64,
     etw_provisional_tracker_evicted: u64,
     etw_tracker_instances_evicted: u64,
@@ -111,6 +116,11 @@ impl Default for LiveCaptureState {
             etw_network_queue_dropped_records: 0,
             etw_network_pending_evicted: 0,
             etw_network_ambiguous_pid_dropped: 0,
+            etw_file_queue_dropped_records: 0,
+            etw_file_pending_evicted: 0,
+            etw_file_ambiguous_pid_dropped: 0,
+            etw_file_pending_irp_evicted: 0,
+            etw_file_path_cache_evicted: 0,
             etw_provisional_capacity_dropped: 0,
             etw_provisional_tracker_evicted: 0,
             etw_tracker_instances_evicted: 0,
@@ -291,6 +301,7 @@ pub(crate) async fn start_live_capture(options: &TopOptions) -> LiveCapture {
 
     let stop_signal = Arc::new(AtomicBool::new(false));
     let mut runner = WindowsEtwProcessRunner::new(pid)
+        .with_file_io(true)
         .with_network(true)
         .with_stop_signal(Arc::clone(&stop_signal));
     let stream = match runner.run().await {
@@ -323,7 +334,7 @@ pub(crate) async fn start_live_capture(options: &TopOptions) -> LiveCapture {
         state,
         handle,
         start_note: Some(format!(
-            "Windows ETW process and network capture enabled for PID {pid}; command lines are omitted"
+            "Windows ETW process, file, and network capture enabled for PID {pid}; command lines are omitted"
         )),
         stop_signal: Some(stop_signal),
     }
@@ -386,12 +397,12 @@ fn live_capture_status_note(state: &LiveCaptureState, fallback: Option<&str>) ->
     let loss_note = etw_loss_note(state);
     if state.consumer_stopped {
         Some(format!(
-            "Windows ETW process and network capture stopped for PID {root_pid} ({status}; {} decode errors, {} queued records drained{loss_note}); showing process snapshots and agent-native sessions only",
+            "Windows ETW process, file, and network capture stopped for PID {root_pid} ({status}; {} decode errors, {} queued records drained{loss_note}); showing process snapshots and agent-native sessions only",
             state.etw_decode_errors, state.etw_records_drained,
         ))
     } else {
         Some(format!(
-            "Windows ETW process and network capture active for PID {root_pid}; command lines are omitted{loss_note}"
+            "Windows ETW process, file, and network capture active for PID {root_pid}; command lines are omitted{loss_note}"
         ))
     }
 }
@@ -422,6 +433,14 @@ fn etw_loss_note(state: &LiveCaptureState) -> String {
             "network ambiguous PID drops",
             state.etw_network_ambiguous_pid_dropped,
         ),
+        ("file queue drops", state.etw_file_queue_dropped_records),
+        ("file pending records evicted", state.etw_file_pending_evicted),
+        (
+            "file ambiguous PID drops",
+            state.etw_file_ambiguous_pid_dropped,
+        ),
+        ("file pending IRPs evicted", state.etw_file_pending_irp_evicted),
+        ("file path cache evicted", state.etw_file_path_cache_evicted),
         (
             "provisional exit capacity drops",
             state.etw_provisional_capacity_dropped,
@@ -551,6 +570,21 @@ fn update_etw_loss_counters(state: &mut LiveCaptureState, data: &serde_json::Val
     if let Some(value) = counter("network_ambiguous_pid_dropped") {
         state.etw_network_ambiguous_pid_dropped =
             state.etw_network_ambiguous_pid_dropped.max(value);
+    }
+    if let Some(value) = counter("file_queue_dropped_records") {
+        state.etw_file_queue_dropped_records = state.etw_file_queue_dropped_records.max(value);
+    }
+    if let Some(value) = counter("file_pending_evicted") {
+        state.etw_file_pending_evicted = state.etw_file_pending_evicted.max(value);
+    }
+    if let Some(value) = counter("file_ambiguous_pid_dropped") {
+        state.etw_file_ambiguous_pid_dropped = state.etw_file_ambiguous_pid_dropped.max(value);
+    }
+    if let Some(value) = counter("file_pending_irp_evicted") {
+        state.etw_file_pending_irp_evicted = state.etw_file_pending_irp_evicted.max(value);
+    }
+    if let Some(value) = counter("file_path_cache_evicted") {
+        state.etw_file_path_cache_evicted = state.etw_file_path_cache_evicted.max(value);
     }
     if let Some(value) = counter("provisional_terminates_capacity_dropped") {
         state.etw_provisional_capacity_dropped = state.etw_provisional_capacity_dropped.max(value);
@@ -982,5 +1016,67 @@ mod tests {
             row.audit_type == "network"
                 && row.details.get("capture_root_pid").and_then(|v| v.as_u64()) == Some(4242)
         }));
+    }
+
+    #[test]
+    fn windows_etw_file_events_preserve_actions_outcomes_and_loss_counters() {
+        let state = Arc::new(Mutex::new(LiveCaptureState {
+            root_pid: Some(4242),
+            consumer_status: Some("active".to_string()),
+            ..LiveCaptureState::default()
+        }));
+
+        for (event_name, action, outcome, nt_status, path, q_drop, p_evict, irp_evict, cache_evict, amb_drop) in [
+            ("FILE_CREATE", "create", "success", None, r"C:\repo\a.txt", 1, 0, 0, 0, 0),
+            ("FILE_DELETE", "delete", "failure", Some("0xC0000121"), r"C:\repo\locked.txt", 1, 2, 3, 4, 5),
+            ("FILE_WRITE", "write", "unknown", None, r"C:\repo\b.txt", 2, 2, 3, 4, 5),
+            ("FILE_READ", "read", "success", None, r"C:\repo\readme.md", 2, 2, 3, 4, 5),
+        ] {
+            record_live_capture_event(
+                &state,
+                &Event::new(
+                    "process".to_string(),
+                    4301,
+                    "codex.exe".to_string(),
+                    json!({
+                        "event": event_name,
+                        "action": action,
+                        "outcome": outcome,
+                        "nt_status": nt_status,
+                        "pid": 4301,
+                        "comm": "codex.exe",
+                        "path": path,
+                        "capture_root_pid": 4242,
+                        "capture": {
+                            "file_queue_dropped_records": q_drop,
+                            "file_pending_evicted": p_evict,
+                            "file_pending_irp_evicted": irp_evict,
+                            "file_path_cache_evicted": cache_evict,
+                            "file_ambiguous_pid_dropped": amb_drop
+                        }
+                    }),
+                ),
+            );
+        }
+
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.etw_file_queue_dropped_records, 2);
+        assert_eq!(guard.etw_file_pending_evicted, 2);
+        assert_eq!(guard.etw_file_pending_irp_evicted, 3);
+        assert_eq!(guard.etw_file_path_cache_evicted, 4);
+        assert_eq!(guard.etw_file_ambiguous_pid_dropped, 5);
+        let note = live_capture_status_note(&guard, None).unwrap();
+        assert!(note.contains("file queue drops: 2"));
+        assert!(note.contains("file pending records evicted: 2"));
+        assert!(note.contains("file pending IRPs evicted: 3"));
+        assert!(note.contains("file path cache evicted: 4"));
+        assert!(note.contains("file ambiguous PID drops: 5"));
+
+        let snap = guard.view.export_snapshot(SnapshotOptions {
+            audit_limit: 10_000,
+        });
+        let counters = crate::model::AuditCounters::by_pid(&snap.audit_events);
+        assert_eq!(counters[&4301].file_events, 4);
+        assert_eq!(counters[&4301].file_failures, 1);
     }
 }

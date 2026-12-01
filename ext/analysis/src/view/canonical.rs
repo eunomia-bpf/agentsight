@@ -19,6 +19,7 @@ pub enum EventKind {
     ProcessExec,
     ProcessExit,
     FsOpen,
+    FsRead,
     FsWrite,
     FsMutation,
     StdioMessage,
@@ -202,6 +203,7 @@ pub fn normalize_event(event: &Event, raw_event_id: String) -> CanonicalEvent {
         kind = match event_name {
             "EXEC" => EventKind::ProcessExec,
             "EXIT" => EventKind::ProcessExit,
+            e if e.contains("FILE_READ") => EventKind::FsRead,
             e if e.contains("FILE_OPEN") => EventKind::FsOpen,
             e if e.contains("FILE_WRITE") => EventKind::FsWrite,
             e if e.contains("FILE_") => EventKind::FsMutation,
@@ -335,11 +337,27 @@ fn build_summary(
         EventKind::ProcessExit => {
             process_exit_summary(data).or_else(|| Some("process exit".to_string()))
         }
-        EventKind::FsOpen | EventKind::FsWrite | EventKind::FsMutation => data
+        EventKind::FsOpen | EventKind::FsRead | EventKind::FsWrite | EventKind::FsMutation => data
             .get("path")
             .or_else(|| data.get("filepath"))
             .and_then(|v| v.as_str())
-            .map(|p| format!("file {}", p)),
+            .map(|p| {
+                if let Some(outcome) = data.get("outcome").and_then(Value::as_str) {
+                    let action = data
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("access");
+                    if outcome == "failure"
+                        && let Some(nt_status) = data.get("nt_status").and_then(Value::as_str)
+                    {
+                        format!("file {action} {p} (failure: {nt_status})")
+                    } else {
+                        format!("file {action} {p} ({outcome})")
+                    }
+                } else {
+                    format!("file {}", p)
+                }
+            }),
         EventKind::StdioMessage => data
             .get("stream")
             .and_then(|v| v.as_str())
@@ -399,5 +417,47 @@ mod tests {
         assert_eq!(canonical.kind, EventKind::LlmRequest);
         assert_eq!(canonical.provider.as_deref(), Some("anthropic"));
         assert_eq!(canonical.model.as_deref(), Some("claude-sonnet-4-20250514"));
+    }
+
+    #[test]
+    fn normalizes_file_read_distinct_from_mutations_and_includes_outcome_summary() {
+        let read_event = Event::new_with_timestamp(
+            1,
+            "process".to_string(),
+            42,
+            "app.exe".to_string(),
+            json!({
+                "event": "FILE_READ",
+                "action": "read",
+                "outcome": "success",
+                "path": r"C:\repo\notes.md",
+            }),
+        );
+        let read_canonical = normalize_event(&read_event, "raw-read".to_string());
+        assert_eq!(read_canonical.kind, EventKind::FsRead);
+        assert_eq!(
+            read_canonical.summary.as_deref(),
+            Some(r"file read C:\repo\notes.md (success)")
+        );
+
+        let fail_event = Event::new_with_timestamp(
+            2,
+            "process".to_string(),
+            42,
+            "app.exe".to_string(),
+            json!({
+                "event": "FILE_OPEN",
+                "action": "open",
+                "outcome": "failure",
+                "nt_status": "0xC0000022",
+                "path": r"C:\repo\secret.txt",
+            }),
+        );
+        let fail_canonical = normalize_event(&fail_event, "raw-fail".to_string());
+        assert_eq!(fail_canonical.kind, EventKind::FsOpen);
+        assert_eq!(
+            fail_canonical.summary.as_deref(),
+            Some(r"file open C:\repo\secret.txt (failure: 0xC0000022)")
+        );
     }
 }
