@@ -13,22 +13,16 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
-#include <wchar.h>
 
 /*
  * Validate a UTF-8 sequence starting at str. Returns the sequence length in
  * bytes, or 0 when invalid (bad start byte, truncated, overlong encoding,
- * surrogate, or out-of-range code point). Requires a UTF-8 locale to be set
- * by the caller's main() for mbrtowc().
+ * surrogate, or out-of-range code point), independent of the locale.
  */
 static inline int validate_utf8_char(const unsigned char *str, size_t remaining)
 {
 	unsigned char c;
 	int expected_len = 0;
-	char temp[5] = {0};
-	wchar_t wc;
-	mbstate_t state;
-	size_t result;
 
 	if (!str || remaining == 0)
 		return 0;
@@ -49,11 +43,10 @@ static inline int validate_utf8_char(const unsigned char *str, size_t remaining)
 	if (remaining < (size_t)expected_len)
 		return 0;
 
-	memcpy(temp, str, expected_len > 4 ? 4 : expected_len);
-	memset(&state, 0, sizeof(state));
-	result = mbrtowc(&wc, temp, expected_len, &state);
-	if (result == (size_t)-1 || result == (size_t)-2 || result == 0)
-		return 0;
+	for (int i = 1; i < expected_len; i++) {
+		if ((str[i] & 0xC0) != 0x80)
+			return 0;
+	}
 
 	if (expected_len == 2) {
 		unsigned int codepoint = ((c & 0x1F) << 6) | (str[1] & 0x3F);
@@ -135,22 +128,55 @@ static inline void json_print_escaped_quoted(const char *buf, unsigned int len)
 }
 
 /*
- * Escape a NUL-terminated string into dst for embedding in a JSON string
- * (minimal set: backslash, quote, newline, tab). Used where output is
- * composed into a fixed buffer instead of streamed.
+ * Escape a NUL-terminated string into dst. Match json_print_escaped(),
+ * stopping before any escape or UTF-8 sequence that cannot fit whole.
  */
 static inline void json_escape(const char *src, char *dst, size_t dst_size)
 {
 	size_t j = 0;
 
-	for (size_t i = 0; src[i] && j < dst_size - 2; i++) {
-		switch (src[i]) {
-		case '\\': if (j + 2 < dst_size) { dst[j++] = '\\'; dst[j++] = '\\'; } break;
-		case '"':  if (j + 2 < dst_size) { dst[j++] = '\\'; dst[j++] = '"'; } break;
-		case '\n': if (j + 2 < dst_size) { dst[j++] = '\\'; dst[j++] = 'n'; } break;
-		case '\t': if (j + 2 < dst_size) { dst[j++] = '\\'; dst[j++] = 't'; } break;
-		default:   dst[j++] = src[i]; break;
+	if (!dst_size)
+		return;
+
+	for (size_t i = 0, n = strlen(src); i < n;) {
+		unsigned char c = src[i];
+		char escape = 0;
+		size_t len = 1, width = 1;
+
+		switch (c) {
+		case '\\': escape = '\\'; break;
+		case '"':  escape = '"'; break;
+		case '\n': escape = 'n'; break;
+		case '\r': escape = 'r'; break;
+		case '\t': escape = 't'; break;
+		case '\b': escape = 'b'; break;
+		case '\f': escape = 'f'; break;
 		}
+		if (escape) {
+			width = 2;
+		} else if (c >= 128) {
+			int valid = validate_utf8_char(
+				(const unsigned char *)&src[i], n - i);
+			if (valid > 0)
+				len = width = valid;
+			else
+				width = 6;
+		} else if (c < 32 || c == 127) {
+			width = 6;
+		}
+
+		if (width >= dst_size - j)
+			break;
+		if (escape) {
+			dst[j] = '\\';
+			dst[j + 1] = escape;
+		} else if (width == 6) {
+			snprintf(dst + j, dst_size - j, "\\u%04x", (unsigned)c);
+		} else {
+			memcpy(dst + j, src + i, len);
+		}
+		j += width;
+		i += len;
 	}
 	dst[j] = '\0';
 }
