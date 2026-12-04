@@ -241,6 +241,70 @@ static void test_codex_buffer_plaintext_v2_signature(void)
 	unlink(template);
 }
 
+/* A minimal ELF64 with .text, .symtab and .strtab naming rustls 0.23's
+ * buffer_plaintext the way rustc's v0 mangling does in goose 1.61.1. */
+static char *write_rustls_symbol_fixture(const char *version)
+{
+	static const char sym_name[] =
+		"_RNvMs_NtCs4b3BHVXdWPH_6rustls12common_stateNtB4_11CommonState16buffer_plaintext";
+	char template[] = "/tmp/agentsight-rustls-symbol-test.XXXXXX";
+	uint8_t data[1024] = {};
+	Elf64_Ehdr *ehdr = (Elf64_Ehdr *)data;
+	Elf64_Shdr *shdrs = (Elf64_Shdr *)(data + 0x200);
+	Elf64_Sym *syms = (Elf64_Sym *)(data + 0x140);
+	char *strtab = (char *)(data + 0x180);
+	int fd = mkstemp(template);
+
+	if (fd < 0)
+		return NULL;
+	memcpy(ehdr->e_ident, ELFMAG, SELFMAG);
+	ehdr->e_ident[EI_CLASS] = ELFCLASS64;
+	ehdr->e_shoff = 0x200;
+	ehdr->e_shentsize = sizeof(Elf64_Shdr);
+	ehdr->e_shnum = 4;
+	memcpy(data + 0x48, version, strlen(version));
+	shdrs[1] = (Elf64_Shdr) { .sh_type = SHT_PROGBITS, .sh_addr = 0x401000,
+				  .sh_offset = 0x100, .sh_size = 0x40 };
+	shdrs[2] = (Elf64_Shdr) { .sh_type = SHT_SYMTAB, .sh_link = 3,
+				  .sh_offset = 0x140, .sh_size = 2 * sizeof(Elf64_Sym),
+				  .sh_entsize = sizeof(Elf64_Sym) };
+	shdrs[3] = (Elf64_Shdr) { .sh_type = SHT_STRTAB, .sh_offset = 0x180,
+				  .sh_size = sizeof(sym_name) + 1 };
+	memcpy(strtab + 1, sym_name, sizeof(sym_name));
+	syms[1] = (Elf64_Sym) { .st_name = 1,
+				.st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC),
+				.st_shndx = 1, .st_value = 0x401010 };
+	if (write(fd, data, sizeof(data)) != sizeof(data)) {
+		close(fd);
+		unlink(template);
+		return NULL;
+	}
+	close(fd);
+	return strdup(template);
+}
+
+static void test_rustls_buffer_plaintext_symbol(void)
+{
+	struct codex_rustls_offsets offsets;
+	char *path = write_rustls_symbol_fixture("rustls-0.23.46");
+
+	check(path && rustls_find_buffer_plaintext_symbols(path, &offsets)
+		      && offsets.count == 1 && offsets.entries[0].offset == 0x110
+		      && offsets.entries[0].plaintext,
+	      "finds rustls 0.23 buffer_plaintext by symbol");
+	if (path) {
+		unlink(path);
+		free(path);
+	}
+	path = write_rustls_symbol_fixture("rustls-0.22.4");
+	check(path && !rustls_find_buffer_plaintext_symbols(path, &offsets),
+	      "rejects buffer_plaintext symbols outside rustls 0.23");
+	if (path) {
+		unlink(path);
+		free(path);
+	}
+}
+
 static void test_live_codex_buffer_plaintext(void)
 {
 	static const char *const paths[] = {
@@ -272,6 +336,7 @@ int main(void)
 	test_grok_signature_detection();
 	test_codex_buffer_plaintext_signature();
 	test_codex_buffer_plaintext_v2_signature();
+	test_rustls_buffer_plaintext_symbol();
 	test_live_codex_buffer_plaintext();
 	printf("Tests passed: %d\n", tests_run - tests_failed);
 	printf("Tests failed: %d\n", tests_failed);

@@ -978,6 +978,8 @@ int main(int argc, char **argv) {
 	struct sslsniff_bpf *obj = NULL;
 	struct ring_buffer *rb = NULL;
 	size_t grok_rustls_offset = 0;
+	struct codex_rustls_offsets rustls_symbols = {};
+	bool have_rustls_symbols = false;
 	bool is_codex = false;
 	bool is_grok = false;
 	bool grok_rustls = false;
@@ -987,6 +989,8 @@ int main(int argc, char **argv) {
 	if (err)
 		return err;
 	if (env.extra_lib) {
+		have_rustls_symbols = rustls_find_buffer_plaintext_symbols(
+			env.extra_lib, &rustls_symbols);
 		is_codex = codex_binary_has_tls_markers(env.extra_lib);
 		is_grok = grok_binary_has_tls_markers(env.extra_lib);
 		grok_rustls = is_grok
@@ -1008,7 +1012,7 @@ int main(int argc, char **argv) {
 		bpf_program__set_autoload(obj->progs.probe_rustls_write, false);
 		bpf_program__set_autoload(obj->progs.probe_rustls_write_vectored, false);
 	}
-	if (!grok_rustls && !is_codex)
+	if (!grok_rustls && !is_codex && !have_rustls_symbols)
 		bpf_program__set_autoload(
 			obj->progs.probe_rustls_buffer_plaintext, false);
 
@@ -1111,8 +1115,16 @@ int main(int argc, char **argv) {
 				 env.extra_lib, (long)err);
 		} else {
 			// Some stripped static clients use rustls; other clients use
-			// the existing generic BoringSSL detector.
-			if (is_codex) {
+			// the existing generic BoringSSL detector. A rustls symbol
+			// is exact, so it comes before the byte signatures.
+			if (have_rustls_symbols) {
+				fprintf(stderr,
+					"rustls buffer_plaintext symbol found in %s. "
+					"Attaching %zu offsets...\n",
+					env.extra_lib, rustls_symbols.count);
+				err = attach_codex_rustls(obj, env.extra_lib,
+							  &rustls_symbols);
+			} else if (is_codex) {
 				err = attach_codex_ssl(obj, env.extra_lib);
 			} else if (grok_rustls) {
 				fprintf(stderr,
