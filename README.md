@@ -114,11 +114,12 @@ For local use, install with `cargo install agentsight` or download the latest
 release binary, then start with `agentsight top`. Use the examples below when
 you want to record a specific command or inspect saved sessions.
 
-GitHub releases provide `agentsight-x86_64` and `agentsight-aarch64` for Linux.
-The unsuffixed `agentsight` asset remains an x86_64 compatibility alias.
-Native Windows builds are exercised by the Windows CI workflow; until a Windows
-release asset is published, download its `agentsight-windows-x86_64` artifact or
-build the collector crate from source.
+GitHub releases provide `agentsight-x86_64` and `agentsight-aarch64` for Linux
+(with the unsuffixed `agentsight` asset kept as an x86_64 compatibility alias),
+and `agentsight-windows-x86_64.exe` with its `.sha256` checksum for Windows
+x86_64. The Windows CI workflow also uploads a short-lived
+`agentsight-windows-x86_64` artifact for pull requests and unreleased commits,
+or you can build the collector crate from source.
 
 For Linux and Windows installation, background monitoring, Node binding,
 automatic startup, upgrades, and removal, see
@@ -146,6 +147,14 @@ agentsight vis
 GIF export requires local Chromium and FFmpeg. Use
 `agentsight vis -o output/agent-nebula.html` for a self-contained HTML artifact
 that needs neither dependency to generate.
+
+`agentsight vis` is the **offline CLI artifact** path: it scans local Claude,
+Codex, and Gemini session files for a Git worktree and writes GIF/HTML/MP4.
+The **web UI Nebula view** (below) is a different entry point for the same
+branded visualization: it projects file events from a live Node materialized
+view (`audit_events` with `audit_type=file`), prepares layout on the collector,
+and plays back in the browser. Open [http://127.0.0.1:7395](http://127.0.0.1:7395)
+and select **Agent Nebula** beside the machine overview.
 
 ### Querying Past Sessions
 
@@ -209,6 +218,7 @@ During a session, visit [http://127.0.0.1:7395](http://127.0.0.1:7395) for live 
 - **Process Tree**: http://127.0.0.1:7395/tree
 - **Event Log**: http://127.0.0.1:7395/logs
 - **Metrics View**: http://127.0.0.1:7395/metrics
+- **Agent Nebula**: open the Node at http://127.0.0.1:7395/ and select **Agent Nebula** — repository file evolution (stars + areas) from Node file audits; layout is prepared by the collector at `GET /api/v1/nebula`, while the browser only renders and plays back. Distinct from `agentsight vis`, which builds offline GIF/HTML artifacts from native agent session logs.
 
 For a saved SQLite session, run `agentsight report serve --db run.db` and open the same routes.
 

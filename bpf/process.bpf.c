@@ -64,8 +64,9 @@ const volatile unsigned long long min_duration_ns = 0;
 
 #include "process_ext/bpf_common.h"
 
-/* Bash readline uretprobe handler */
-SEC("uretprobe//usr/bin/bash:readline")
+/* Bash readline uretprobe handler. Attached by name from process.c, because
+ * which ELF defines `readline` differs between distros (issue #250). */
+SEC("uretprobe")
 int BPF_URETPROBE(bash_readline, const void *ret)
 {
 	struct event *e;
@@ -135,6 +136,8 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 		return 0;
 
 	/* fill out the sample with data */
+	e->cgroup_id = bpf_get_current_cgroup_id();
+	current_pid_namespace(&e->pidns, &e->pidns_pid);
 	e->type = EVENT_TYPE_PROCESS;
 	e->exit_event = false;
 	e->pid = pid;
@@ -236,6 +239,8 @@ int handle_exit(struct trace_event_raw_sched_process_template* ctx)
 	/* fill out the sample with data */
 	task = (struct task_struct *)bpf_get_current_task();
 
+	e->cgroup_id = bpf_get_current_cgroup_id();
+	current_pid_namespace(&e->pidns, &e->pidns_pid);
 	e->type = EVENT_TYPE_PROCESS;
 	e->exit_event = true;
 	e->duration_ns = duration_ns;

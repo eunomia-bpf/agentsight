@@ -17,19 +17,30 @@
 //! token extraction happen before this sink sees the row; this sink only maps
 //! stable view data to OTLP.
 //!
-use crate::analyzers::AnalyzerError;
-use crate::model::{LlmCallRow, ViewResult, ViewSink};
+//! Tool rows are mapped as well. A tool request the model produced in a
+//! response (no end time) becomes a `gen_ai.tool.call` event on that call's
+//! chat span, and an executed tool (with an end time) becomes an
+//! `execute_tool {name}` INTERNAL span. The view emits a response's tool rows
+//! before the call row itself, so rows that belong to a call are held until the
+//! call is exported and then share its trace, with the chat span as parent.
+//!
+use crate::analyzers::{AnalyzerError, RedactionMode, redact_json_value};
+use crate::model::{LlmCallRow, ToolCallRow, ViewResult, ViewSink};
 use crate::view::llm::provider_from_host;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 /// Default OTLP/HTTP receiver endpoint (OpenTelemetry Collector).
 const DEFAULT_OTLP_ENDPOINT: &str = "http://localhost:4318";
+
+/// Calls whose tool rows are held while waiting for the call row. A call that
+/// never completes would otherwise keep its rows forever.
+const MAX_PENDING_TOOL_CALLS: usize = 1024;
 
 #[derive(Clone, Default)]
 struct SpanInput {
@@ -64,10 +75,16 @@ pub struct OtelExporter {
     service_name: String,
     /// Whether to attach prompt/completion content (`gen_ai.{input,output}.messages`).
     capture_content: bool,
+    /// Redaction applied when `capture_content` is enabled.
+    redaction_mode: RedactionMode,
     /// Trace IDs assigned to conversation/session identifiers in this recording.
     trace_ids: HashMap<String, String>,
     /// Recording-scoped trace used when a call has no correlation identifier.
     fallback_trace_id: String,
+    /// Tool rows waiting for the LLM call they belong to, keyed by call id.
+    pending_tools: HashMap<String, Vec<ToolCallRow>>,
+    /// Call ids in `pending_tools`, oldest first, to bound the buffer.
+    pending_order: VecDeque<String>,
     client: Arc<Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>>,
 }
 
@@ -93,10 +110,19 @@ impl OtelExporter {
             traces_url,
             service_name,
             capture_content,
+            redaction_mode: RedactionMode::Preview,
             trace_ids: HashMap::new(),
             fallback_trace_id: new_trace_id(),
+            pending_tools: HashMap::new(),
+            pending_order: VecDeque::new(),
             client: Arc::new(Client::builder(TokioExecutor::new()).build_http()),
         }
+    }
+
+    /// Override the content redaction strategy used when `capture_content` is enabled.
+    pub fn with_redaction(mut self, mode: RedactionMode) -> Self {
+        self.redaction_mode = mode;
+        self
     }
 
     fn trace_id_for(&mut self, conversation_id: Option<&str>, session_id: Option<&str>) -> String {
@@ -115,6 +141,185 @@ impl OtelExporter {
             .entry(key)
             .or_insert_with(new_trace_id)
             .clone()
+    }
+
+    /// Hold a tool row until the call it belongs to is exported. A row emitted
+    /// again under the same id replaces the earlier one.
+    fn hold_tool(&mut self, call_id: String, row: &ToolCallRow) {
+        let rows = self.pending_tools.entry(call_id.clone()).or_default();
+        if rows.is_empty() {
+            self.pending_order.push_back(call_id);
+        }
+        match rows.iter_mut().find(|held| held.id == row.id) {
+            Some(held) => *held = row.clone(),
+            None => rows.push(row.clone()),
+        }
+        while self.pending_order.len() > MAX_PENDING_TOOL_CALLS {
+            if let Some(oldest) = self.pending_order.pop_front() {
+                self.pending_tools.remove(&oldest);
+            }
+        }
+    }
+
+    fn take_tools(&mut self, call_id: &str) -> Vec<ToolCallRow> {
+        let rows = self.pending_tools.remove(call_id).unwrap_or_default();
+        if !rows.is_empty() {
+            self.pending_order.retain(|id| id != call_id);
+        }
+        rows
+    }
+
+    fn export(&self, payload: Value) {
+        let client = self.client.clone();
+        let url = self.traces_url.clone();
+        tokio::spawn(async move {
+            if let Err(e) = post_otlp(&client, &url, payload).await {
+                log::warn!("OtelExporter: failed to export span: {}", e);
+            }
+        });
+    }
+}
+
+/// The LLM call a tool row was found in. The view builds these rows with
+/// `conversation_id: conv-{llm_call_id}` (and `id: tool-{llm_call_id}-…`); the
+/// conversation form is used because it holds the call id alone.
+fn tool_call_llm_id(row: &ToolCallRow) -> Option<&str> {
+    row.conversation_id
+        .as_deref()
+        .and_then(|id| id.strip_prefix("conv-"))
+        .filter(|id| !id.is_empty())
+}
+
+fn tool_attributes(
+    row: &ToolCallRow,
+    capture_content: bool,
+    redaction_mode: RedactionMode,
+) -> Vec<Value> {
+    let mut attributes = vec![attr_str(
+        "gen_ai.tool.name",
+        row.tool_name.as_deref().unwrap_or("unknown"),
+    )];
+    if let Some(call_id) = &row.tool_call_id {
+        attributes.push(attr_str("gen_ai.tool.call.id", call_id));
+    }
+    if let Some(pid) = row.related_pid {
+        attributes.push(attr_int("process.pid", pid as i64));
+    }
+    if capture_content {
+        if !row.input.is_null() {
+            attributes.push(attr_str(
+                "gen_ai.tool.call.arguments",
+                &redact_for_export(&row.input, redaction_mode),
+            ));
+        }
+        if !row.output.is_null() {
+            attributes.push(attr_str(
+                "gen_ai.tool.call.result",
+                &redact_for_export(&row.output, redaction_mode),
+            ));
+        }
+    }
+    attributes
+}
+
+/// A tool request seen in a model response, as an event on the chat span.
+fn tool_request_event(
+    row: &ToolCallRow,
+    capture_content: bool,
+    redaction_mode: RedactionMode,
+) -> Value {
+    let time_ms = row.start_timestamp_ms.unwrap_or(row.timestamp_ms);
+    json!({
+        "timeUnixNano": ((time_ms as u128) * 1_000_000).to_string(),
+        "name": "gen_ai.tool.call",
+        "attributes": tool_attributes(row, capture_content, redaction_mode),
+    })
+}
+
+/// An executed tool as an `execute_tool` span, or `None` for a row without an
+/// end time, which is a request rather than an execution.
+fn execute_tool_span(
+    row: &ToolCallRow,
+    trace_id: &str,
+    parent_span_id: Option<&str>,
+    capture_content: bool,
+    redaction_mode: RedactionMode,
+) -> Option<Value> {
+    let end_ms = row.end_timestamp_ms?;
+    let start_ms = row
+        .start_timestamp_ms
+        .or_else(|| row.duration_ms.and_then(|d| end_ms.checked_sub(d)))
+        .unwrap_or(end_ms);
+    let mut attributes = vec![attr_str("gen_ai.operation.name", "execute_tool")];
+    attributes.extend(tool_attributes(row, capture_content, redaction_mode));
+    let failed = matches!(row.status.as_deref(), Some("error" | "failed" | "failure"));
+    let status = if failed {
+        json!({ "code": 2 })
+    } else {
+        json!({ "code": 1 })
+    };
+    let mut span = json!({
+        "traceId": trace_id,
+        "spanId": new_span_id(),
+        "name": format!("execute_tool {}", row.tool_name.as_deref().unwrap_or("unknown")),
+        "kind": 1, // SPAN_KIND_INTERNAL
+        "startTimeUnixNano": ((start_ms as u128) * 1_000_000).to_string(),
+        "endTimeUnixNano": ((end_ms as u128) * 1_000_000).to_string(),
+        "attributes": attributes,
+        "status": status,
+    });
+    if let Some(parent) = parent_span_id {
+        span["parentSpanId"] = json!(parent);
+    }
+    Some(span)
+}
+
+/// Wrap spans in an OTLP/HTTP JSON `ExportTraceServiceRequest`.
+fn otlp_request(service_name: &str, spans: Vec<Value>) -> Value {
+    json!({
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [ attr_str("service.name", service_name) ]
+            },
+            "scopeSpans": [{
+                "scope": { "name": "agentsight", "version": env!("CARGO_PKG_VERSION") },
+                "spans": spans
+            }]
+        }]
+    })
+}
+
+/// Add a call's held tool rows to its chat span payload: requests as events on
+/// the chat span, executions as child spans in the same trace.
+fn attach_tools(
+    payload: &mut Value,
+    tools: &[ToolCallRow],
+    capture_content: bool,
+    redaction_mode: RedactionMode,
+) {
+    let spans = &mut payload["resourceSpans"][0]["scopeSpans"][0]["spans"];
+    let chat = &spans[0];
+    let trace_id = chat["traceId"].as_str().unwrap_or_default().to_string();
+    let span_id = chat["spanId"].as_str().unwrap_or_default().to_string();
+    let mut events = Vec::new();
+    let mut children = Vec::new();
+    for row in tools {
+        match execute_tool_span(
+            row,
+            &trace_id,
+            Some(&span_id),
+            capture_content,
+            redaction_mode,
+        ) {
+            Some(span) => children.push(span),
+            None => events.push(tool_request_event(row, capture_content, redaction_mode)),
+        }
+    }
+    if !events.is_empty() {
+        spans[0]["events"] = Value::Array(events);
+    }
+    if let Some(list) = spans.as_array_mut() {
+        list.extend(children);
     }
 }
 
@@ -177,6 +382,16 @@ fn attr_str_array(key: &str, items: &[String]) -> Value {
     json!({ "key": key, "value": { "arrayValue": { "values": values } } })
 }
 
+/// Serialize a captured JSON value for OTLP export, applying content redaction unless disabled.
+fn redact_for_export(value: &Value, mode: RedactionMode) -> String {
+    if mode == RedactionMode::Disabled {
+        return value.to_string();
+    }
+    let mut cloned = value.clone();
+    let _ = redact_json_value(&mut cloned, mode);
+    cloned.to_string()
+}
+
 /// Construct the OTLP/HTTP JSON `ExportTraceServiceRequest` body for a single
 /// span built from a request/response pair.
 fn build_otlp_payload(
@@ -188,6 +403,7 @@ fn build_otlp_payload(
     status_code: Option<u16>,
     response_body: Option<&Value>,
     capture_content: bool,
+    redaction_mode: RedactionMode,
 ) -> Value {
     let model_name = req.model.as_deref().unwrap_or("unknown");
 
@@ -281,7 +497,10 @@ fn build_otlp_payload(
             attributes.push(attr_str_array("gen_ai.response.finish_reasons", &reasons));
         }
         if capture_content {
-            attributes.push(attr_str("gen_ai.output.messages", &body.to_string()));
+            attributes.push(attr_str(
+                "gen_ai.output.messages",
+                &redact_for_export(body, redaction_mode),
+            ));
         }
     }
 
@@ -297,26 +516,19 @@ fn build_otlp_payload(
         attributes.push(attr_str("gen_ai.input.messages", msgs));
     }
 
-    json!({
-        "resourceSpans": [{
-            "resource": {
-                "attributes": [ attr_str("service.name", service_name) ]
-            },
-            "scopeSpans": [{
-                "scope": { "name": "agentsight", "version": env!("CARGO_PKG_VERSION") },
-                "spans": [{
-                    "traceId": trace_id,
-                    "spanId": span_id,
-                    "name": format!("chat {}", model_name),
-                    "kind": 3, // SPAN_KIND_CLIENT
-                    "startTimeUnixNano": req.start_unix_nano.to_string(),
-                    "endTimeUnixNano": end_unix_nano.to_string(),
-                    "attributes": attributes,
-                    "status": span_status
-                }]
-            }]
-        }]
-    })
+    otlp_request(
+        service_name,
+        vec![json!({
+            "traceId": trace_id,
+            "spanId": span_id,
+            "name": format!("chat {}", model_name),
+            "kind": 3, // SPAN_KIND_CLIENT
+            "startTimeUnixNano": req.start_unix_nano.to_string(),
+            "endTimeUnixNano": end_unix_nano.to_string(),
+            "attributes": attributes,
+            "status": span_status
+        })],
+    )
 }
 
 fn new_trace_id() -> String {
@@ -328,7 +540,11 @@ fn new_span_id() -> String {
 }
 
 impl SpanInput {
-    fn from_call(call: &LlmCallRow, capture_content: bool) -> Self {
+    fn from_call(
+        call: &LlmCallRow,
+        capture_content: bool,
+        redaction_mode: RedactionMode,
+    ) -> Self {
         let request = &call.request;
         let host = call.host.as_deref().unwrap_or_default();
         Self {
@@ -371,7 +587,7 @@ impl SpanInput {
                     request
                         .get("messages")
                         .or_else(|| request.get("input"))
-                        .map(Value::to_string)
+                        .map(|raw| redact_for_export(raw, redaction_mode))
                 })
                 .flatten(),
         }
@@ -383,13 +599,13 @@ impl ViewSink for OtelExporter {
         let Some(end_ms) = call.end_timestamp_ms else {
             return Ok(());
         };
-        let span_input = SpanInput::from_call(call, self.capture_content);
+        let span_input = SpanInput::from_call(call, self.capture_content, self.redaction_mode);
         let trace_id = self.trace_id_for(
             span_input.conversation_id.as_deref(),
             call.session_id.as_deref(),
         );
         let span_id = new_span_id();
-        let payload = build_otlp_payload(
+        let mut payload = build_otlp_payload(
             &self.service_name,
             &trace_id,
             &span_id,
@@ -398,14 +614,36 @@ impl ViewSink for OtelExporter {
             call.status_code,
             Some(&call.response),
             self.capture_content,
+            self.redaction_mode,
         );
-        let client = self.client.clone();
-        let url = self.traces_url.clone();
-        tokio::spawn(async move {
-            if let Err(e) = post_otlp(&client, &url, payload).await {
-                log::warn!("OtelExporter: failed to export span: {}", e);
-            }
-        });
+        let tools = self.take_tools(&call.id);
+        attach_tools(
+            &mut payload,
+            &tools,
+            self.capture_content,
+            self.redaction_mode,
+        );
+        self.export(payload);
+        Ok(())
+    }
+
+    fn tool_call(&mut self, row: &ToolCallRow) -> ViewResult<()> {
+        if let Some(call_id) = tool_call_llm_id(row) {
+            self.hold_tool(call_id.to_string(), row);
+            return Ok(());
+        }
+        // Without a call link the synthetic ids are absent; group like a call
+        // without a conversation id, by session or else the recording trace.
+        let trace_id = self.trace_id_for(None, row.session_id.as_deref());
+        if let Some(span) = execute_tool_span(
+            row,
+            &trace_id,
+            None,
+            self.capture_content,
+            self.redaction_mode,
+        ) {
+            self.export(otlp_request(&self.service_name, vec![span]));
+        }
         Ok(())
     }
 }
@@ -571,6 +809,7 @@ mod tests {
             Some(200),
             Some(&response),
             false,
+            RedactionMode::Preview,
         );
 
         let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
@@ -636,7 +875,17 @@ mod tests {
             input_messages: None,
             ..Default::default()
         };
-        let payload = build_otlp_payload("agentsight", "t", "s", &req, 2, Some(429), None, false);
+        let payload = build_otlp_payload(
+            "agentsight",
+            "t",
+            "s",
+            &req,
+            2,
+            Some(429),
+            None,
+            false,
+            RedactionMode::Preview,
+        );
         let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         assert_eq!(span["status"]["code"], 2);
     }
@@ -666,8 +915,8 @@ mod tests {
         let first = completed_call("first", Some("session-a"), Some("chatcmpl-a"), json!({}));
         let second = completed_call("second", Some("session-a"), Some("chatcmpl-b"), json!({}));
 
-        let first_input = SpanInput::from_call(&first, false);
-        let second_input = SpanInput::from_call(&second, false);
+        let first_input = SpanInput::from_call(&first, false, RedactionMode::Preview);
+        let second_input = SpanInput::from_call(&second, false, RedactionMode::Preview);
         assert!(first_input.conversation_id.is_none());
         assert_eq!(
             exporter.trace_id_for(
@@ -693,8 +942,8 @@ mod tests {
         let mut second = completed_call("second", Some("session-b"), None, json!({}));
         second.response = json!({ "thread": { "id": "conversation-a" } });
 
-        let first_input = SpanInput::from_call(&first, false);
-        let second_input = SpanInput::from_call(&second, false);
+        let first_input = SpanInput::from_call(&first, false, RedactionMode::Preview);
+        let second_input = SpanInput::from_call(&second, false, RedactionMode::Preview);
         assert_eq!(
             first_input.conversation_id.as_deref(),
             Some("conversation-a")
@@ -720,5 +969,295 @@ mod tests {
             exporter.trace_id_for(None, None)
         );
         assert_ne!(new_span_id(), new_span_id());
+    }
+
+    #[test]
+    fn content_capture_redacts_secrets_according_to_redaction_mode() {
+        let aws = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let openai = ["sk-proj-", "abc1234567890XYZ9876543210"].concat();
+        let uri_pw = ["SuperSecret", "Pw99"].concat();
+        let uri = format!("postgres://alice:{uri_pw}@db.internal:5432/prod");
+
+        let mut call = completed_call(
+            "secret-call",
+            Some("session-s"),
+            None,
+            json!({
+                "model": "gpt-4o",
+                "messages": [{
+                    "role": "user",
+                    "content": format!("Use {aws} and {openai}")
+                }]
+            }),
+        );
+        call.response = json!({
+            "id": "resp_1",
+            "choices": [{ "message": { "content": format!("Connected to {uri}") } }]
+        });
+
+        let preview_input = SpanInput::from_call(&call, true, RedactionMode::Preview);
+        let preview_payload = build_otlp_payload(
+            "agentsight",
+            "t",
+            "s",
+            &preview_input,
+            2_000_000,
+            Some(200),
+            Some(&call.response),
+            true,
+            RedactionMode::Preview,
+        );
+        let preview_attrs = preview_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+            ["attributes"]
+            .as_array()
+            .unwrap();
+        let find_attr = |attrs: &[Value], k: &str| {
+            attrs
+                .iter()
+                .find(|a| a["key"] == k)
+                .and_then(|a| a["value"]["stringValue"].as_str())
+                .map(str::to_string)
+        };
+        let in_preview = find_attr(preview_attrs, "gen_ai.input.messages").unwrap();
+        let out_preview = find_attr(preview_attrs, "gen_ai.output.messages").unwrap();
+        assert!(in_preview.contains("AKIA****MPLE"));
+        assert!(in_preview.contains("sk-proj-****3210"));
+        assert!(!in_preview.contains(&aws));
+        assert!(out_preview.contains("postgres://alice:****@db.internal:5432/prod"));
+        assert!(!out_preview.contains(&uri_pw));
+
+        let full_input = SpanInput::from_call(&call, true, RedactionMode::Full);
+        let full_payload = build_otlp_payload(
+            "agentsight",
+            "t",
+            "s",
+            &full_input,
+            2_000_000,
+            Some(200),
+            Some(&call.response),
+            true,
+            RedactionMode::Full,
+        );
+        let full_attrs = full_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+            .as_array()
+            .unwrap();
+        let in_full = find_attr(full_attrs, "gen_ai.input.messages").unwrap();
+        let out_full = find_attr(full_attrs, "gen_ai.output.messages").unwrap();
+        assert!(in_full.contains("[REDACTED:aws_access_key]"));
+        assert!(in_full.contains("[REDACTED:provider_api_key]"));
+        assert!(out_full.contains("[REDACTED:credential_uri]"));
+
+        let disabled_input = SpanInput::from_call(&call, true, RedactionMode::Disabled);
+        let disabled_payload = build_otlp_payload(
+            "agentsight",
+            "t",
+            "s",
+            &disabled_input,
+            2_000_000,
+            Some(200),
+            Some(&call.response),
+            true,
+            RedactionMode::Disabled,
+        );
+        let disabled_attrs = disabled_payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+            ["attributes"]
+            .as_array()
+            .unwrap();
+        assert!(
+            find_attr(disabled_attrs, "gen_ai.input.messages")
+                .unwrap()
+                .contains(&aws)
+        );
+
+        let exporter_default = OtelExporter::new(Some("http://localhost:4318".to_string()), true);
+        assert_eq!(exporter_default.redaction_mode, RedactionMode::Preview);
+        let exporter_full = exporter_default.with_redaction(RedactionMode::Full);
+        assert_eq!(exporter_full.redaction_mode, RedactionMode::Full);
+    }
+
+    fn tool_row(id: &str, conversation_id: Option<&str>, end: Option<u64>) -> ToolCallRow {
+        ToolCallRow {
+            id: id.to_string(),
+            session_id: None,
+            conversation_id: conversation_id.map(str::to_string),
+            timestamp_ms: 1_500,
+            tool_name: Some("bash".to_string()),
+            tool_call_id: Some("toolu_1".to_string()),
+            start_timestamp_ms: Some(1_500),
+            end_timestamp_ms: end,
+            duration_ms: None,
+            status: Some(
+                if end.is_some() {
+                    "completed"
+                } else {
+                    "observed"
+                }
+                .to_string(),
+            ),
+            input: json!({ "command": "ls" }),
+            output: Value::Null,
+            related_pid: Some(42),
+            related_event_id: None,
+            view_source: "view".to_string(),
+            confidence: Some(0.9),
+        }
+    }
+
+    fn attr<'a>(attributes: &'a Value, key: &str) -> Option<&'a Value> {
+        attributes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["key"] == key)
+            .map(|a| &a["value"])
+    }
+
+    #[test]
+    fn links_tool_rows_to_their_call_by_conversation_id() {
+        let row = tool_row("tool-llm-7-toolu_1", Some("conv-llm-7"), None);
+        assert_eq!(tool_call_llm_id(&row), Some("llm-7"));
+        assert_eq!(
+            tool_call_llm_id(&tool_row("t", Some("thread_abc"), None)),
+            None
+        );
+        assert_eq!(tool_call_llm_id(&tool_row("t", Some("conv-"), None)), None);
+        assert_eq!(tool_call_llm_id(&tool_row("t", None, None)), None);
+    }
+
+    #[test]
+    fn requests_become_chat_events_and_executions_child_spans() {
+        let call = completed_call(
+            "llm-7",
+            Some("session-s"),
+            None,
+            json!({ "model": "gpt-4o" }),
+        );
+        let input = SpanInput::from_call(&call, false, RedactionMode::Preview);
+        let mut payload = build_otlp_payload(
+            "agentsight",
+            "trace-1",
+            "chat-span",
+            &input,
+            2_000_000,
+            Some(200),
+            None,
+            false,
+            RedactionMode::Preview,
+        );
+        let tools = vec![
+            tool_row("tool-llm-7-a", Some("conv-llm-7"), None),
+            tool_row("tool-llm-7-b", Some("conv-llm-7"), Some(1_800)),
+        ];
+        attach_tools(&mut payload, &tools, false, RedactionMode::Preview);
+
+        let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        assert_eq!(spans.len(), 2);
+        let events = spans[0]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["name"], "gen_ai.tool.call");
+        assert_eq!(events[0]["timeUnixNano"], "1500000000");
+        assert_eq!(
+            attr(&events[0]["attributes"], "gen_ai.tool.name").unwrap()["stringValue"],
+            "bash"
+        );
+        assert!(attr(&events[0]["attributes"], "gen_ai.tool.call.arguments").is_none());
+
+        let child = &spans[1];
+        assert_eq!(child["name"], "execute_tool bash");
+        assert_eq!(child["kind"], 1);
+        assert_eq!(child["traceId"], "trace-1");
+        assert_eq!(child["parentSpanId"], "chat-span");
+        assert_eq!(child["startTimeUnixNano"], "1500000000");
+        assert_eq!(child["endTimeUnixNano"], "1800000000");
+        assert_eq!(child["status"]["code"], 1);
+        let attrs = &child["attributes"];
+        assert_eq!(
+            attr(attrs, "gen_ai.operation.name").unwrap()["stringValue"],
+            "execute_tool"
+        );
+        assert_eq!(
+            attr(attrs, "gen_ai.tool.call.id").unwrap()["stringValue"],
+            "toolu_1"
+        );
+        assert_eq!(attr(attrs, "process.pid").unwrap()["intValue"], "42");
+        assert!(attr(attrs, "gen_ai.conversation.id").is_none());
+    }
+
+    #[test]
+    fn execute_tool_span_needs_an_end_time() {
+        assert!(
+            execute_tool_span(
+                &tool_row("t", None, None),
+                "t",
+                None,
+                false,
+                RedactionMode::Preview
+            )
+            .is_none()
+        );
+
+        let mut row = tool_row("t", None, Some(5_000));
+        row.start_timestamp_ms = None;
+        row.duration_ms = Some(1_200);
+        row.status = Some("error".to_string());
+        let span = execute_tool_span(&row, "trace", None, false, RedactionMode::Preview).unwrap();
+        assert_eq!(span["startTimeUnixNano"], "3800000000");
+        assert_eq!(span["status"]["code"], 2);
+        assert!(span.get("parentSpanId").is_none());
+    }
+
+    #[test]
+    fn tool_content_is_opt_in_and_redacted() {
+        let openai = ["sk-proj-", "abc1234567890XYZ9876543210"].concat();
+        let mut row = tool_row("t", None, Some(2_000));
+        row.input = json!({ "command": format!("curl -H 'Authorization: Bearer {openai}'") });
+        row.output = json!({ "stdout": "ok" });
+
+        let preview = execute_tool_span(&row, "t", None, true, RedactionMode::Preview).unwrap();
+        let args =
+            attr(&preview["attributes"], "gen_ai.tool.call.arguments").unwrap()["stringValue"]
+                .as_str()
+                .unwrap();
+        assert!(!args.contains(&openai), "{args}");
+        assert!(attr(&preview["attributes"], "gen_ai.tool.call.result").is_some());
+
+        let disabled = execute_tool_span(&row, "t", None, true, RedactionMode::Disabled).unwrap();
+        let raw =
+            attr(&disabled["attributes"], "gen_ai.tool.call.arguments").unwrap()["stringValue"]
+                .as_str()
+                .unwrap();
+        assert!(raw.contains(&openai));
+    }
+
+    #[test]
+    fn held_tool_rows_are_replaced_by_id_and_bounded() {
+        let mut exporter = OtelExporter::new(Some("http://localhost:4318".to_string()), false);
+        let mut first = tool_row("tool-llm-1-a", Some("conv-llm-1"), None);
+        exporter.hold_tool("llm-1".to_string(), &first);
+        first.tool_name = Some("read".to_string());
+        exporter.hold_tool("llm-1".to_string(), &first);
+        exporter.hold_tool(
+            "llm-1".to_string(),
+            &tool_row("tool-llm-1-b", Some("conv-llm-1"), None),
+        );
+
+        let held = exporter.take_tools("llm-1");
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0].tool_name.as_deref(), Some("read"));
+        assert!(exporter.take_tools("llm-1").is_empty());
+
+        for i in 0..=MAX_PENDING_TOOL_CALLS {
+            exporter.hold_tool(format!("llm-{i}"), &tool_row(&format!("t{i}"), None, None));
+        }
+        assert_eq!(exporter.pending_tools.len(), MAX_PENDING_TOOL_CALLS);
+        assert!(exporter.take_tools("llm-0").is_empty());
+        assert_eq!(
+            exporter
+                .take_tools(&format!("llm-{MAX_PENDING_TOOL_CALLS}"))
+                .len(),
+            1
+        );
     }
 }
