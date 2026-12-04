@@ -352,16 +352,48 @@ static bool grok_find_rustls_buffer_plaintext_offset(const char *binary_path,
 /*
  * Unstripped rustls binaries (goose, for example) name the plaintext funnel
  * in .symtab, so no byte signature is needed. Mangled names carry a per-build
- * crate hash; match the stable path in both v0 and legacy mangling. Only
- * rustls 0.23 passes OutboundChunks by pointer in the second argument, as
- * probe_rustls_buffer_plaintext expects, so other versions are rejected.
- * Returns the file offsets of every match, for uprobe attachment.
+ * crate hash; match the stable path in both v0 and legacy mangling, and
+ * nothing after it (closures and shims extend the name). Only rustls 0.23
+ * passes OutboundChunks by pointer in the second argument, as
+ * probe_rustls_buffer_plaintext expects, so a binary whose cargo paths name
+ * any other rustls version is rejected. Returns the distinct file offsets of
+ * the matches, for uprobe attachment.
  */
+static bool rustls_only_v0_23(const uint8_t *data, size_t size)
+{
+	static const char path[] = "/rustls-0.";
+	size_t search = 0;
+	bool found = false;
+
+	for (;;) {
+		size_t at = codex_find_pattern(data + search, size - search,
+					       (const uint8_t *)path,
+					       sizeof(path) - 1);
+		if (at == (size_t)-1)
+			return found;
+		search += at + sizeof(path) - 1;
+		if (size - search < 3 || memcmp(data + search, "23.", 3) != 0)
+			return false;
+		found = true;
+	}
+}
+
+static bool rustls_is_buffer_plaintext_symbol(const char *sym)
+{
+	static const char name[] = "11CommonState16buffer_plaintext";
+	const char *rest;
+
+	if (!strstr(sym, "6rustls") || !(rest = strstr(sym, name)))
+		return false;
+	rest += sizeof(name) - 1;
+	return *rest == '\0' || strncmp(rest, ".llvm.", 6) == 0
+	       || (strlen(rest) == 20 && strncmp(rest, "17h", 3) == 0
+		   && rest[19] == 'E');
+}
+
 static bool rustls_find_buffer_plaintext_symbols(const char *binary_path,
 						 struct codex_rustls_offsets *out)
 {
-	static const char version[] = "rustls-0.23.";
-	static const char name[] = "11CommonState16buffer_plaintext";
 	const Elf64_Ehdr *ehdr;
 	const Elf64_Shdr *shdrs;
 	struct stat st;
@@ -388,8 +420,7 @@ static bool rustls_find_buffer_plaintext_symbols(const char *binary_path,
 	    || ehdr->e_shentsize != sizeof(Elf64_Shdr)
 	    || ehdr->e_shoff > size
 	    || ehdr->e_shnum > (size - ehdr->e_shoff) / sizeof(Elf64_Shdr)
-	    || codex_find_pattern(data, size, (const uint8_t *)version,
-				  sizeof(version) - 1) == (size_t)-1)
+	    || !rustls_only_v0_23(data, size))
 		goto out;
 	shdrs = (const Elf64_Shdr *)(data + ehdr->e_shoff);
 	for (size_t s = 0; s < ehdr->e_shnum; s++) {
@@ -412,6 +443,8 @@ static bool rustls_find_buffer_plaintext_symbols(const char *binary_path,
 		for (size_t i = 0; i < symtab->sh_size / sizeof(Elf64_Sym); i++) {
 			const Elf64_Sym *sym = &syms[i];
 			const Elf64_Shdr *text;
+			size_t offset;
+			bool seen = false;
 
 			if (ELF64_ST_TYPE(sym->st_info) != STT_FUNC
 			    || sym->st_shndx == SHN_UNDEF
@@ -420,20 +453,27 @@ static bool rustls_find_buffer_plaintext_symbols(const char *binary_path,
 			    || !memchr(names + sym->st_name, '\0',
 				       strtab->sh_size - sym->st_name))
 				continue;
-			if (!strstr(names + sym->st_name, "6rustls")
-			    || !strstr(names + sym->st_name, name))
+			if (!rustls_is_buffer_plaintext_symbol(names + sym->st_name))
 				continue;
 			text = &shdrs[sym->st_shndx];
-			if (sym->st_value < text->sh_addr
+			if (!(text->sh_flags & SHF_EXECINSTR)
+			    || sym->st_value < text->sh_addr
 			    || sym->st_value - text->sh_addr >= text->sh_size
-			    || text->sh_offset + (sym->st_value - text->sh_addr)
-				       >= size)
+			    || text->sh_offset >= size
+			    || sym->st_value - text->sh_addr
+				       >= size - text->sh_offset)
 				continue;
-			if (out->count == CODEX_MAX_RUSTLS_OFFSETS)
+			offset = text->sh_offset + (sym->st_value - text->sh_addr);
+			for (size_t j = 0; j < out->count; j++)
+				seen |= out->entries[j].offset == offset;
+			if (seen)
+				continue;
+			if (out->count == CODEX_MAX_RUSTLS_OFFSETS) {
+				out->count = 0;
 				goto out;
+			}
 			out->entries[out->count++] = (struct codex_rustls_offset) {
-				.offset = text->sh_offset
-					  + (sym->st_value - text->sh_addr),
+				.offset = offset,
 				.plaintext = true,
 			};
 		}
