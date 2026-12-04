@@ -39,7 +39,7 @@ static __always_inline void extract_dir_prefix(const char *path, char *out, int 
 static __always_inline void copy_str_to(char *dst, int dst_len, const char *src)
 {
 	#pragma unroll
-	for (int i = 0; i < DETAIL_LEN; i++) {
+	for (int i = 0; i < MAX_FILENAME_LEN; i++) {
 		if (i >= dst_len - 1)
 			break;
 		char c = src[i];
@@ -91,24 +91,157 @@ static __always_inline void write_path_read_failure(char *buf, int buf_len, long
 	buf[pos] = '\0';
 }
 
+#ifndef AT_FDCWD
+#define AT_FDCWD -100
+#endif
+
+/* Directory levels plus mount crossings walked to resolve a relative path. */
+#define PATH_WALK_STEPS 24
+/* Offsets into the buffer are masked with this; each write is at most
+ * MAX_FILENAME_LEN bytes, so PATH_BUF_LEN holds any masked write. */
+#define PATH_OFF_MASK 127
+#define PATH_BUF_LEN 256
+
+struct path_scratch {
+	const unsigned char *names[PATH_WALK_STEPS];
+	char buf[PATH_BUF_LEN];
+	char filepath[MAX_FILENAME_LEN];
+};
+
+/* The aggregate key and value already fill most of the 512-byte BPF stack,
+ * which resolve_relative_path() shares as a subprogram. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct path_scratch);
+} path_scratch_map SEC(".maps");
+
+/* Write "<dir>/<user_path>" to s->buf, where <dir> is the directory a
+ * relative path is looked up in: the cwd for AT_FDCWD, otherwise the file
+ * behind dirfd. bpf_d_path() is not available from a tracepoint, so walk
+ * d_parent and cross mounts through struct mount, stopping at the task's
+ * root the way d_path() does. The result is cut at MAX_FILENAME_LEN - 1
+ * bytes keeping the head, as an absolute path read from user memory is.
+ * Returns 0 on success; on failure the caller keeps the bare name.
+ */
+static __noinline int resolve_relative_path(int dirfd, const char *user_path,
+					    struct path_scratch *s)
+{
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+	struct dentry *dentry, *root_dentry, *parent;
+	struct vfsmount *vfs, *root_vfs;
+	struct mount *mnt, *mnt_parent;
+	bool reached_root = false;
+	int n = 0, off = 0;
+	long r;
+
+	root_dentry = BPF_CORE_READ(task, fs, root.dentry);
+	root_vfs = BPF_CORE_READ(task, fs, root.mnt);
+	if (dirfd == AT_FDCWD) {
+		dentry = BPF_CORE_READ(task, fs, pwd.dentry);
+		vfs = BPF_CORE_READ(task, fs, pwd.mnt);
+	} else {
+		struct fdtable *fdt = BPF_CORE_READ(task, files, fdt);
+		struct file **fds = BPF_CORE_READ(fdt, fd);
+		struct file *file = NULL;
+
+		if (dirfd < 0 || (unsigned int)dirfd >= BPF_CORE_READ(fdt, max_fds))
+			return -1;
+		if (bpf_probe_read_kernel(&file, sizeof(file), &fds[dirfd]) || !file)
+			return -1;
+		dentry = BPF_CORE_READ(file, f_path.dentry);
+		vfs = BPF_CORE_READ(file, f_path.mnt);
+	}
+	if (!dentry || !vfs)
+		return -1;
+	mnt = (void *)vfs - bpf_core_field_offset(struct mount, mnt);
+
+	/* names[] is filled leaf first, one entry per directory level. */
+	#pragma unroll
+	for (int i = 0; i < PATH_WALK_STEPS; i++) {
+		if (dentry == root_dentry && vfs == root_vfs) {
+			reached_root = true;
+			break;
+		}
+		if (dentry == BPF_CORE_READ(vfs, mnt_root)) {
+			mnt_parent = BPF_CORE_READ(mnt, mnt_parent);
+			if (mnt_parent == mnt) {
+				/* Root mount of the namespace. */
+				reached_root = true;
+				break;
+			}
+			dentry = BPF_CORE_READ(mnt, mnt_mountpoint);
+			mnt = mnt_parent;
+			vfs = (void *)mnt + bpf_core_field_offset(struct mount, mnt);
+			continue;
+		}
+		parent = BPF_CORE_READ(dentry, d_parent);
+		if (parent == dentry) {
+			reached_root = true;
+			break;
+		}
+		if (n < PATH_WALK_STEPS)
+			s->names[n++] = BPF_CORE_READ(dentry, d_name.name);
+		dentry = parent;
+	}
+	/* Deeper than the walk: a partial path would look absolute. */
+	if (!reached_root)
+		return -1;
+
+	#pragma unroll
+	for (int i = PATH_WALK_STEPS - 1; i >= 0; i--) {
+		if (i >= n || off >= MAX_FILENAME_LEN - 1)
+			continue;
+		s->buf[off & PATH_OFF_MASK] = '/';
+		off++;
+		r = bpf_probe_read_kernel_str(&s->buf[off & PATH_OFF_MASK],
+					      MAX_FILENAME_LEN, s->names[i]);
+		if (r <= 0)
+			return -1;
+		off += r - 1;
+	}
+	if (off < MAX_FILENAME_LEN - 1) {
+		s->buf[off & PATH_OFF_MASK] = '/';
+		off++;
+		r = bpf_probe_read_user_str(&s->buf[off & PATH_OFF_MASK],
+					    MAX_FILENAME_LEN, user_path);
+		if (r <= 0)
+			return -1;
+	}
+	s->buf[MAX_FILENAME_LEN - 1] = '\0';
+	return 0;
+}
+
 /* Shared helper: aggregate a file path event with extra info */
-static __always_inline int agg_path_event(const char *user_path, u32 event_type)
+static __always_inline int agg_path_event(int dirfd, const char *user_path, u32 event_type)
 {
 	if (!trace_fs_mutations)
 		return 0;
 	if (!is_event_tracked())
 		return 0;
 
-	char filepath[MAX_FILENAME_LEN] = {};
+	u32 zero = 0;
+	struct path_scratch *s = bpf_map_lookup_elem(&path_scratch_map, &zero);
+	if (!s)  /* cannot happen for a one-entry array */
+		return 0;
+	char *filepath = s->filepath;
 	/* A failed read no longer drops the event. The aggregate keeps its type
 	 * and pid, detail stays empty, and extra says why the path is missing. */
-	long path_rc = bpf_probe_read_user_str(filepath, sizeof(filepath), user_path);
+	filepath[0] = '\0';
+	long path_rc = bpf_probe_read_user_str(filepath, MAX_FILENAME_LEN, user_path);
+	const char *path = filepath;
+
+	/* A relative path names a file only together with its directory. */
+	if (path_rc > 1 && filepath[0] != '/' &&
+	    resolve_relative_path(dirfd, user_path, s) == 0)
+		path = s->buf;
 
 	struct agg_key key = {};
 	key.pid = bpf_get_current_pid_tgid() >> 32;
 	key.event_type = event_type;
 	key.process_start_ns = current_process_start_ns();
-	extract_dir_prefix(filepath, key.detail, sizeof(key.detail));
+	extract_dir_prefix(path, key.detail, sizeof(key.detail));
 
 	struct agg_value *val = bpf_map_lookup_elem(&event_agg_map, &key);
 	if (val) {
@@ -116,7 +249,7 @@ static __always_inline int agg_path_event(const char *user_path, u32 event_type)
 		val->last_ts = bpf_ktime_get_ns();
 		bpf_get_current_comm(val->comm, sizeof(val->comm));
 		if (path_rc >= 0)
-			copy_str_to(val->extra, sizeof(val->extra), filepath);
+			copy_str_to(val->extra, sizeof(val->extra), path);
 		else
 			write_path_read_failure(val->extra, sizeof(val->extra), path_rc);
 	} else {
@@ -126,7 +259,7 @@ static __always_inline int agg_path_event(const char *user_path, u32 event_type)
 		new_val.last_ts = new_val.first_ts;
 		bpf_get_current_comm(new_val.comm, sizeof(new_val.comm));
 		if (path_rc >= 0)
-			copy_str_to(new_val.extra, sizeof(new_val.extra), filepath);
+			copy_str_to(new_val.extra, sizeof(new_val.extra), path);
 		else
 			write_path_read_failure(new_val.extra, sizeof(new_val.extra), path_rc);
 
@@ -158,22 +291,29 @@ int trace_raw_path(struct trace_event_raw_sys_enter *ctx)
 	const char *a0 = (const char *)ctx->args[0];
 	const char *a1 = (const char *)ctx->args[1];
 	const char *a3 = (const char *)ctx->args[3];
+	/* The directory a relative path is looked up in. */
+	int fd0 = (int)ctx->args[0];
+	int fd2 = (int)ctx->args[2];
+	int dirfd = AT_FDCWD;
 	const char *path;
 	u32 event_type;
 
 	switch (ctx->id) {
 #ifdef __TARGET_ARCH_x86
 	case 258:  /* __NR_mkdirat(dirfd, path, mode) */
+		dirfd = fd0;
 		path = a1;
 		event_type = EVENT_TYPE_DIR_CREATE;
 		break;
 	case 263:  /* __NR_unlinkat(dirfd, path, flags) */
+		dirfd = fd0;
 		path = a1;
 		event_type = EVENT_TYPE_FILE_DELETE;
 		break;
 	case 264:  /* __NR_renameat(olddirfd, oldpath, newdirfd, newpath) */
 	case 316:  /* __NR_renameat2(..., flags) */
-		/* newpath is args[3] */
+		/* newpath is args[3], looked up in newdirfd (args[2]) */
+		dirfd = fd2;
 		path = a3;
 		event_type = EVENT_TYPE_FILE_RENAME;
 		break;
@@ -183,6 +323,7 @@ int trace_raw_path(struct trace_event_raw_sys_enter *ctx)
 		event_type = EVENT_TYPE_DIR_CREATE;
 		break;
 	case 87:  /* __NR_unlink(path) */
+	case 84:  /* __NR_rmdir(path) */
 		path = a0;
 		event_type = EVENT_TYPE_FILE_DELETE;
 		break;
@@ -194,16 +335,19 @@ int trace_raw_path(struct trace_event_raw_sys_enter *ctx)
 	/* The generic table that arm64 uses; there is no plain mkdir/unlink
 	 * there, only the *at forms. */
 	case 34:  /* __NR_mkdirat(dirfd, path, mode) */
+		dirfd = fd0;
 		path = a1;
 		event_type = EVENT_TYPE_DIR_CREATE;
 		break;
 	case 35:  /* __NR_unlinkat(dirfd, path, flags) */
+		dirfd = fd0;
 		path = a1;
 		event_type = EVENT_TYPE_FILE_DELETE;
 		break;
 	case 38:   /* __NR_renameat(olddirfd, oldpath, newdirfd, newpath) */
 	case 276:  /* __NR_renameat2(..., flags) */
-		/* newpath is args[3] */
+		/* newpath is args[3], looked up in newdirfd (args[2]) */
+		dirfd = fd2;
 		path = a3;
 		event_type = EVENT_TYPE_FILE_RENAME;
 		break;
@@ -212,7 +356,7 @@ int trace_raw_path(struct trace_event_raw_sys_enter *ctx)
 		return 0;
 	}
 
-	return agg_path_event(path, event_type);
+	return agg_path_event(dirfd, path, event_type);
 }
 
 SEC("tp/syscalls/sys_enter_ftruncate")

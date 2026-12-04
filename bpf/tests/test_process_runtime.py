@@ -8,6 +8,7 @@ import json
 from collections import Counter
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -342,6 +343,53 @@ def test_trace_fs_summary_events():
         tempdir.cleanup()
 
 
+def test_trace_fs_relative_paths_resolved():
+    """Relative fs paths carry their directory: dirfd for *at, cwd otherwise (#298)."""
+    sess = TracerSession("-m", "0", "--trace-fs", "--heartbeat", "1", wait_attach=0)
+    # A short base keeps every joined path well inside the 63-byte detail.
+    # Under /tmp this is often a tmpfs mount, so the walk crosses a mount.
+    base = os.path.realpath(tempfile.mkdtemp(prefix="as298-"))
+    a = os.path.join(base, "a")
+    b = os.path.join(a, "b")
+    old_cwd = os.getcwd()
+    fd = None
+    try:
+        os.makedirs(b)
+        for name in ("x", "z"):
+            open(os.path.join(b, name), "w").close()
+        open(os.path.join(a, "y"), "w").close()
+        fd = os.open(b, os.O_RDONLY | os.O_DIRECTORY)
+        sess.wait_probe_ready()
+        os.mkdir("m", dir_fd=fd)                                # mkdirat(fd, "m")
+        os.rename("z", "z2", src_dir_fd=fd, dst_dir_fd=fd)      # renameat(fd, .., fd, "z2")
+        os.unlink("x", dir_fd=fd)                               # unlinkat(fd, "x")
+        os.chdir(a)
+        os.unlink("y")                                          # unlink("y") / unlinkat(AT_FDCWD, "y")
+        os.chdir(old_cwd)
+        time.sleep(0.5)
+        sess.stop()
+        pid = os.getpid()
+        summaries = [e for e in sess.events()
+                     if e.get("event") == "SUMMARY" and e.get("pid") == pid]
+        expected = (
+            ("DIR_CREATE", b, os.path.join(b, "m")),
+            ("FILE_RENAME", b, os.path.join(b, "z2")),
+            ("FILE_DELETE", b, os.path.join(b, "x")),
+            ("FILE_DELETE", a, os.path.join(a, "y")),
+        )
+        for kind, detail, extra in expected:
+            assert_true(any(e.get("type") == kind and e.get("detail") == detail
+                            and e.get("extra") == extra for e in summaries),
+                        f"missing {kind} detail={detail} extra={extra}; observed "
+                        f"{[(e.get('type'), e.get('detail'), e.get('extra')) for e in summaries]}")
+    finally:
+        os.chdir(old_cwd)
+        if fd is not None:
+            os.close(fd)
+        sess.cleanup()
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def test_trace_net_summary_events():
     sess = TracerSession("-m", "0", "--trace-net")
     try:
@@ -665,6 +713,7 @@ TESTS = [
     test_session_filter_tracks_session_tree_only,
     test_filter_mode_without_selector_does_not_fallback,
     test_trace_fs_summary_events,
+    test_trace_fs_relative_paths_resolved,
     test_trace_net_summary_events,
     test_resolved_file_access,
     test_probe_heartbeat,
