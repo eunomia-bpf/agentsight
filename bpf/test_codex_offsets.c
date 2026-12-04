@@ -324,6 +324,9 @@ static void test_rustls_buffer_plaintext_symbol(void)
 				  "_ZN6rustls12common_state11CommonState16buffer_plaintext17h0123456789abcdefE") == 1,
 	      "finds rustls 0.23 buffer_plaintext by legacy symbol");
 	check(rustls_symbol_count("/rustls-0.23.46/src/conn.rs",
+				  "_ZN6rustls12common_state11CommonState16buffer_plaintext17h0123456789abcdefE.llvm.42") == 1,
+	      "finds a legacy symbol with an LLVM suffix");
+	check(rustls_symbol_count("/rustls-0.23.46/src/conn.rs",
 				   RUSTLS_V0_SYMBOL "0") == 0,
 	      "ignores closures inside buffer_plaintext");
 	check(rustls_symbol_count("/rustls-0.22.4/src/conn.rs", RUSTLS_V0_SYMBOL) == 0,

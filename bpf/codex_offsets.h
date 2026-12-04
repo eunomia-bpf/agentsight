@@ -352,8 +352,9 @@ static bool grok_find_rustls_buffer_plaintext_offset(const char *binary_path,
 /*
  * Unstripped rustls binaries (goose, for example) name the plaintext funnel
  * in .symtab, so no byte signature is needed. Mangled names carry a per-build
- * crate hash; match the stable path in both v0 and legacy mangling, and
- * nothing after it (closures and shims extend the name). Only rustls 0.23
+ * crate hash; match the stable path in both v0 and legacy mangling, followed
+ * only by a legacy hash and/or an LLVM ".llvm." suffix (closures and shims
+ * extend the name instead). Only rustls 0.23
  * passes OutboundChunks by pointer in the second argument, as
  * probe_rustls_buffer_plaintext expects, so a binary whose cargo paths name
  * any other rustls version is rejected. Returns the distinct file offsets of
@@ -386,9 +387,9 @@ static bool rustls_is_buffer_plaintext_symbol(const char *sym)
 	if (!strstr(sym, "6rustls") || !(rest = strstr(sym, name)))
 		return false;
 	rest += sizeof(name) - 1;
-	return *rest == '\0' || strncmp(rest, ".llvm.", 6) == 0
-	       || (strlen(rest) == 20 && strncmp(rest, "17h", 3) == 0
-		   && rest[19] == 'E');
+	if (strncmp(rest, "17h", 3) == 0 && strlen(rest) >= 20 && rest[19] == 'E')
+		rest += 20;
+	return *rest == '\0' || strncmp(rest, ".llvm.", 6) == 0;
 }
 
 static bool rustls_find_buffer_plaintext_symbols(const char *binary_path,
