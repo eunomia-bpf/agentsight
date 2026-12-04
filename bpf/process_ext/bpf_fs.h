@@ -130,7 +130,23 @@ static __always_inline int agg_path_event(const char *user_path, u32 event_type)
 		else
 			write_path_read_failure(new_val.extra, sizeof(new_val.extra), path_rc);
 
-		if (bpf_map_update_elem(&event_agg_map, &key, &new_val, BPF_NOEXIST) < 0) {
+		long err = bpf_map_update_elem(&event_agg_map, &key, &new_val,
+					       BPF_NOEXIST);
+		if (err == -EEXIST) {
+			/* Same-key insert race: merge into the winner's entry. */
+			val = bpf_map_lookup_elem(&event_agg_map, &key);
+			if (val) {
+				__sync_fetch_and_add(&val->count, 1);
+				val->last_ts = bpf_ktime_get_ns();
+				bpf_get_current_comm(val->comm, sizeof(val->comm));
+				if (path_rc >= 0)
+					copy_str_to(val->extra, sizeof(val->extra), filepath);
+				else
+					write_path_read_failure(val->extra, sizeof(val->extra), path_rc);
+				return 0;
+			}
+		}
+		if (err < 0) {
 			u32 zero = 0;
 			u64 *overflow = bpf_map_lookup_elem(&agg_overflow_count, &zero);
 			if (overflow)
