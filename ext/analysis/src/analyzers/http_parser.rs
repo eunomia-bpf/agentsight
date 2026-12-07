@@ -487,14 +487,27 @@ impl HTTPParser {
                 ) {
                     Http1Scan::Complete {
                         message, consumed, ..
-                    } => Some((message, consumed, false)),
+                    } => Some((message, consumed, None)),
                     Http1Scan::Incomplete if !head_request => {
                         parse_closed_chunked_response(&state.response_buffer)
-                            .map(|message| (message, state.response_buffer.len(), true))
+                            .map(|message| {
+                                (message, state.response_buffer.len(), Some(TRUNCATION_CLOSED_CHUNKED))
+                            })
+                            .or_else(|| {
+                                closed_content_length_response(&state.response_buffer).map(
+                                    |message| {
+                                        (
+                                            message,
+                                            state.response_buffer.len(),
+                                            Some(TRUNCATION_CLOSED_CONTENT_LENGTH),
+                                        )
+                                    },
+                                )
+                            })
                     }
                     _ => None,
                 };
-                if let Some((message, consumed, closed_before_last_chunk)) = completed {
+                if let Some((message, consumed, closed_truncation)) = completed {
                     let mut metadata = MessageMetadata::default();
                     state.response_metadata.consume(consumed, &mut metadata);
                     let mut original = event.clone();
@@ -520,11 +533,10 @@ impl HTTPParser {
                         None,
                     );
                     response.data["completion_reason"] = serde_json::json!("closed");
-                    if closed_before_last_chunk {
+                    if let Some(reason) = closed_truncation {
                         response.data["end_stream"] = serde_json::json!(false);
                         response.data["body_truncated"] = serde_json::json!(true);
-                        response.data["body_truncation_reason"] =
-                            serde_json::json!("closed_before_last_chunk");
+                        response.data["body_truncation_reason"] = serde_json::json!(reason);
                         response.data["body_captured_bytes"] =
                             serde_json::json!(body_captured_bytes);
                     }
@@ -823,6 +835,8 @@ pub(crate) struct Http1Truncation {
 
 const TRUNCATION_BODY_LIMIT: &str = "body_limit";
 const TRUNCATION_CAPTURE: &str = "capture_truncated";
+const TRUNCATION_CLOSED_CHUNKED: &str = "closed_before_last_chunk";
+const TRUNCATION_CLOSED_CONTENT_LENGTH: &str = "closed_before_content_length";
 
 impl HTTP1ConnectionState {
     fn handle_event(
@@ -1522,6 +1536,27 @@ fn parse_closed_chunked_response(buf: &[u8]) -> Option<Box<HTTPMessage>> {
         return None;
     };
     (consumed == terminated.len()).then_some(message)
+}
+
+/// Recover a Content-Length response whose connection closed before its body
+/// was complete. Only a response with a whole head qualifies: its status and
+/// headers were observed, and the body is reported as the bytes seen so far.
+fn closed_content_length_response(buf: &[u8]) -> Option<Box<HTTPMessage>> {
+    let lead = buf
+        .iter()
+        .take_while(|byte| **byte == b'\r' || **byte == b'\n')
+        .count();
+    if !buf[lead..].starts_with(b"HTTP/") {
+        return None;
+    }
+    let PartialFraming::ContentLength { total } = http1_partial_framing(buf) else {
+        return None;
+    };
+    if buf.len() >= total {
+        return None;
+    }
+    let (message, _) = truncated_http1_message(buf)?;
+    Some(Box::new(message))
 }
 
 fn decode_chunked_body(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -4136,6 +4171,81 @@ sec-websocket-extensions: permessage-deflate\r\n\r\n"
         let mut parser = HTTPParser::new().disable_raw_data();
         let events: Vec<Event> = parser.process(input).await.unwrap().collect().await;
         assert!(!events.iter().any(|event| event.data["message_type"] == "response"));
+        assert!(events.iter().any(|event| {
+            event.source == "http_correlation"
+                && event.data["completion_reason"] == "closed"
+                && event.data["http_exchange_id"].is_string()
+        }));
+    }
+
+    async fn closed_content_length_events(response: &[u8]) -> Vec<Event> {
+        let request =
+            b"GET /zen HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\n\r\n".to_vec();
+        let input: EventStream = Box::pin(stream::iter(vec![
+            ssl_event_on(1, 7, "0xlenclose", "WRITE/SEND", request),
+            ssl_event_on(2, 8, "0xlenclose", "READ/RECV", response.to_vec()),
+            ssl_close_on(3, 9, "0xlenclose"),
+        ]));
+        let mut parser = HTTPParser::new().disable_raw_data();
+        parser.process(input).await.unwrap().collect().await
+    }
+
+    fn assert_closed_content_length_response(events: &[Event], body: &str) {
+        let request = events
+            .iter()
+            .find(|event| event.data["message_type"] == "request")
+            .unwrap();
+        let responses: Vec<_> = events
+            .iter()
+            .filter(|event| event.data["message_type"] == "response")
+            .collect();
+        assert_eq!(responses.len(), 1);
+        let response = responses[0];
+        assert_eq!(response.data["http_exchange_id"], request.data["http_exchange_id"]);
+        assert_eq!(response.data["status_code"], 403);
+        assert_eq!(response.data["body"].as_str().unwrap_or(""), body);
+        assert_eq!(response.data["completion_reason"], "closed");
+        assert_eq!(response.data["end_stream"], false);
+        assert_eq!(response.data["body_truncated"], true);
+        assert_eq!(response.data["body_truncation_reason"], "closed_before_content_length");
+        assert_eq!(response.data["body_captured_bytes"], body.len());
+        assert!(response.data["raw_data"].is_null());
+        // The exchange is answered: no unanswered terminal record and no
+        // uncorrelated partial evidence is left for it.
+        assert!(!events.iter().any(|event| {
+            event.source == "http_correlation"
+                && event.data["http_exchange_id"] == request.data["http_exchange_id"]
+                && event.data["message_type"] != "request"
+        }));
+        assert!(!events
+            .iter()
+            .any(|event| event.data["completion_reason"] == "partial"));
+    }
+
+    #[tokio::test]
+    async fn http1_close_after_content_length_head_keeps_correlated_status() {
+        let head = b"HTTP/1.1 403 rate limit exceeded\r\nContent-Type: application/json\r\n\
+    Content-Length: 280\r\n\r\n";
+        let events = closed_content_length_events(head).await;
+        assert_closed_content_length_response(&events, "");
+    }
+
+    #[tokio::test]
+    async fn http1_close_inside_content_length_body_keeps_captured_prefix() {
+        let response = b"HTTP/1.1 403 rate limit exceeded\r\nContent-Type: application/json\r\n\
+    Content-Length: 280\r\n\r\n{\"message\":\"API rate";
+        let events = closed_content_length_events(response).await;
+        assert_closed_content_length_response(&events, "{\"message\":\"API rate");
+    }
+
+    #[tokio::test]
+    async fn http1_close_inside_content_length_head_stays_partial() {
+        let events =
+            closed_content_length_events(b"HTTP/1.1 403 rate limit exceeded\r\nContent-Len").await;
+        assert!(!events.iter().any(|event| event.data["message_type"] == "response"));
+        assert!(events
+            .iter()
+            .any(|event| event.data["completion_reason"] == "partial"));
         assert!(events.iter().any(|event| {
             event.source == "http_correlation"
                 && event.data["completion_reason"] == "closed"
