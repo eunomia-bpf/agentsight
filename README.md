@@ -314,6 +314,22 @@ make -C bpf debug
 - [CLAUDE.md](https://github.com/eunomia-bpf/agentsight/blob/master/CLAUDE.md) - Project guidelines and architecture
 - [docs/design/README.md](https://github.com/eunomia-bpf/agentsight/blob/master/docs/design/README.md) - archived design notes and research drafts
 
+## 📖 Citation
+
+If you use AgentSight or AgentPProf in your research, please cite our **AgenticOS @ SOSP 2026 Best Paper** ([PDF](https://os-for-agent.github.io/papers/AgenticOS_SOSP_2026_paper_27.pdf), [arXiv:2609.20301](https://arxiv.org/abs/2609.20301)):
+
+```bibtex
+@inproceedings{zheng2026agentpprof,
+  title         = {{AgentPProf}: Semantic Profiler for {AI} Agents},
+  author        = {Zheng, Yusheng and Chang, Chaokun and Mao, Yu and Wu, Tianyuan and Huang, Yuxi and Ma, Tao and Mao, Wenan and Cheng, Shuyi and Quinn, Andi and Wang, Wei},
+  booktitle     = {2nd Workshop on Operating Systems Design for AI Agents (AgenticOS 2026), co-located with SOSP 2026},
+  year          = {2026},
+  eprint        = {2609.20301},
+  archivePrefix = {arXiv},
+  url           = {https://arxiv.org/abs/2609.20301}
+}
+```
+
 ## 📄 License
 
 MIT License - see [LICENSE](https://github.com/eunomia-bpf/agentsight/blob/master/LICENSE) for details.
