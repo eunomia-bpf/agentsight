@@ -64,6 +64,10 @@ struct HTTP1SseStream {
     message: HTTPMessage,
     chunked: bool,
     remaining: Option<usize>,
+    /// Data bytes of the current transfer chunk not yet drained, and whether
+    /// that chunk's closing CRLF is still to come.
+    chunk_left: usize,
+    chunk_open: bool,
     metadata: MessageMetadata,
 }
 
@@ -940,6 +944,11 @@ impl HTTP1ConnectionState {
                         Ok(Some((payload, consumed, ended))) => {
                             metadata.consume(consumed, &mut stream.metadata);
                             buffer.drain(..consumed);
+                            // Framing alone (a size line or a CRLF) is not a
+                            // body chunk.
+                            if payload.is_empty() && !ended {
+                                continue;
+                            }
                             outcome.events.push(stream.event(
                                 event,
                                 tid,
@@ -1251,26 +1260,55 @@ fn start_http1_sse(buffer: &[u8]) -> Option<(HTTP1SseStream, usize)> {
             message,
             chunked,
             remaining,
+            chunk_left: 0,
+            chunk_open: false,
             metadata: MessageMetadata::default(),
         },
         consumed,
     ))
 }
 
-// Return at most one transfer chunk. The caller retains unconsumed framing and
-// loops so a following keep-alive response in the same TLS record is not lost.
+// Return at most one transfer chunk, or the part of it that has arrived. The
+// caller retains unconsumed framing and loops so a following keep-alive
+// response in the same TLS record is not lost.
 fn drain_http1_sse(
     buffer: &[u8],
     state: &mut HTTP1SseStream,
 ) -> Result<Option<(Vec<u8>, usize, bool)>, ()> {
     if state.chunked {
-        let Some(line_end) = find_crlf(buffer, 0) else {
+        // A chunk larger than what has arrived is drained as its data comes
+        // in, so its size is not bounded by the HTTP/1 buffer.
+        if state.chunk_left > 0 {
+            let take = state.chunk_left.min(buffer.len());
+            state.chunk_left -= take;
+            return Ok((take > 0).then(|| (buffer[..take].to_vec(), take, false)));
+        }
+        let mut offset = 0;
+        if state.chunk_open {
+            match buffer.get(..2) {
+                None => return Ok(None),
+                Some(b"\r\n") => offset = 2,
+                Some(_) => return Err(()),
+            }
+        }
+        let Some(line_end) = find_crlf(buffer, offset) else {
+            if offset > 0 {
+                state.chunk_open = false;
+                return Ok(Some((Vec::new(), offset, false)));
+            }
             return Ok(None);
         };
-        let size = parse_chunk_size(&buffer[..line_end]).ok_or(())?;
+        let size = parse_chunk_size(&buffer[offset..line_end]).ok_or(())?;
         if size == 0 {
-            return match chunked_message_end(buffer, 0) {
-                ChunkedEnd::Complete(end) => Ok(Some((Vec::new(), end, true))),
+            return match chunked_message_end(buffer, offset) {
+                ChunkedEnd::Complete(end) => {
+                    state.chunk_open = false;
+                    Ok(Some((Vec::new(), end, true)))
+                }
+                ChunkedEnd::Incomplete if offset > 0 => {
+                    state.chunk_open = false;
+                    Ok(Some((Vec::new(), offset, false)))
+                }
                 ChunkedEnd::Incomplete => Ok(None),
                 ChunkedEnd::Malformed => Err(()),
             };
@@ -1279,11 +1317,20 @@ fn drain_http1_sse(
         let end = start.checked_add(size).ok_or(())?;
         let consumed = end.checked_add(2).ok_or(())?;
         if consumed > buffer.len() {
-            return Ok(None);
+            // Drain the data that has arrived; the CRLF is checked later.
+            let take = buffer.len().min(end) - start;
+            state.chunk_left = size - take;
+            state.chunk_open = true;
+            return Ok(Some((
+                buffer[start..start + take].to_vec(),
+                start + take,
+                false,
+            )));
         }
         if &buffer[end..consumed] != b"\r\n" {
             return Err(());
         }
+        state.chunk_open = false;
         Ok(Some((buffer[start..end].to_vec(), consumed, false)))
     } else {
         let take = state.remaining.unwrap_or(buffer.len()).min(buffer.len());

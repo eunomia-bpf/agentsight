@@ -270,6 +270,78 @@ async fn long_http1_sse_drains_body_without_hitting_the_whole_message_limit() {
 }
 
 #[tokio::test]
+async fn one_http1_transfer_chunk_larger_than_the_buffer_is_drained_as_it_arrives() {
+    // A single 2.5 MiB transfer chunk carries a long SSE comment and then the
+    // delta. Its data, its closing CRLF and the zero chunk are split across
+    // records at awkward places, and a second exchange follows on the same
+    // connection.
+    let mut payload = vec![b'x'; 2_500_000];
+    payload[0] = b':';
+    payload.extend(b"\n\n");
+    payload.extend(delta("large", "retained"));
+    let mut body = transfer_chunk(&payload);
+    body.extend(b"0\r\n\r\n");
+    let crlf_cut = body.len() - 6;
+    let mut input = vec![
+        request(1, "0xa"),
+        ssl(2, "0xa", "READ",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"),
+    ];
+    let mut seq = 3;
+    let mut start = 0;
+    while start < crlf_cut {
+        let end = (start + 300_000).min(crlf_cut);
+        input.push(ssl(seq, "0xa", "READ", &body[start..end]));
+        start = end;
+        seq += 1;
+    }
+    input.push(ssl(seq, "0xa", "READ", &body[crlf_cut..]));
+    let next = delta("next", "two");
+    let mut raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+        next.len()
+    )
+    .into_bytes();
+    raw.extend(next);
+    input.push(request(seq + 1, "0xa"));
+    input.push(ssl(seq + 2, "0xa", "READ", &raw));
+    let output = pipeline(input).await;
+    assert_eq!(output.len(), 4, "{output:#?}");
+    assert_eq!(output[1].data["text_content"], "retained");
+    assert_eq!(output[1].data["incomplete"], false);
+    assert!(output[1].data["received_bytes"].as_u64().unwrap() > 2_500_000);
+    assert_eq!(
+        output[0].data["http_exchange_id"],
+        output[1].data["http_exchange_id"]
+    );
+    assert_eq!(output[3].data["text_content"], "two");
+    assert_eq!(
+        output[2].data["http_exchange_id"],
+        output[3].data["http_exchange_id"]
+    );
+}
+
+#[test]
+fn partial_transfer_chunk_framing_is_checked() {
+    let mut stream = start_http1_sse(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    .unwrap()
+    .0;
+    assert_eq!(
+        drain_http1_sse(b"5\r\nab", &mut stream),
+        Ok(Some((b"ab".to_vec(), 5, false)))
+    );
+    assert_eq!(
+        drain_http1_sse(b"cde", &mut stream),
+        Ok(Some((b"cde".to_vec(), 3, false)))
+    );
+    assert_eq!(drain_http1_sse(b"\r", &mut stream), Ok(None));
+    // The chunk's data must be followed by CRLF.
+    assert_eq!(drain_http1_sse(b"XY0\r\n\r\n", &mut stream), Err(()));
+}
+
+#[tokio::test]
 async fn compressed_sse_keeps_the_existing_whole_body_decompression_path() {
     use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
