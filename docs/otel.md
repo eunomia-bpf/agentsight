@@ -143,6 +143,80 @@ Tool rows from the same recording are exported too:
 The view's synthetic per-call conversation id is used only to find the call and
 is never exported as `gen_ai.conversation.id`.
 
+A plan update (Codex `update_plan`, Claude Code `TodoWrite`) is a tool call like
+any other. Its span or event also carries the plan's step counts, so a trace
+shows how the plan progressed without `--otel-capture-content`. The step text
+is exported only as part of the opt-in tool arguments.
+
+| Attribute | Source |
+|-----------|--------|
+| `agentsight.plan.steps` | number of steps in the updated plan |
+| `agentsight.plan.steps.completed` / `.in_progress` / `.pending` | steps with that status; a step without a status counts as pending |
+
+### Agent invocations
+
+A call whose request carries an agent session id (for example Claude Code's
+`metadata.user_id` session) is grouped under an `invoke_agent {name}` INTERNAL
+span, one per session and agent process:
+
+- The `chat` spans of that session name the agent span as their parent, in the
+  session's trace. Calls without a session id keep exporting as before, with no
+  agent span.
+- When the recording includes process events (`record`, or `debug trace
+  --process`), an agent process started below another agent's process (for
+  example Claude Code running `codex exec` through a shell) is a child of that
+  agent's span, in the parent agent's trace.
+- The span is exported when the agent process exits. It starts at the agent's
+  first call and ends at the exit. A non-zero exit code marks it ERROR; zero
+  marks it OK. Agents still running when the recording stops are exported best
+  effort on shutdown, ending at their last call, with an unset status.
+- The span carries no `gen_ai.usage.*`. Token usage stays on each `chat` span,
+  so a rollup that sums `chat` spans counts every call once, nested agents
+  included.
+
+| Attribute | Source |
+|-----------|--------|
+| `gen_ai.operation.name` | `invoke_agent` |
+| `gen_ai.agent.name` | process name of the agent's first call |
+| `agentsight.session.id` | agent session id from the request |
+| `gen_ai.provider.name` | provider of the agent's first call |
+| `process.pid` | agent process |
+| `process.exit.code` | exit code, when the exit was observed |
+
+Sub-agents that run inside the same process and share the parent's session id
+(such as Claude Code's Task sub-agents) are part of that one invocation: the
+captured traffic carries nothing that separates them. Cancellation is not
+distinguished from other exits, since the process probe reports the exit code
+but not a terminating signal.
+
+### Plans
+
+The plan updates of one agent session are also followed as one `plan` INTERNAL
+span, in the trace of the update that opened it, and under the session's
+`invoke_agent` span when that span is open in the same trace:
+
+- The span starts at the first update that has at least one step.
+- It ends at the update that marks every step completed, with status OK. A later
+  update starts the next plan.
+- An update with an empty plan (a cleared todo list) ends it with an unset
+  status, and so do the exit of the session's agent process and the end of the
+  recording while steps remain. The span then ends at the last update.
+- An update that replaces the plan's steps before they are all completed is the
+  same plan: the updates carry nothing that tells a revised plan from a new one.
+- The same tool call seen as a request and as an execution counts once.
+- Updates without a session id are grouped by trace. Such a plan has no agent
+  exit to end it, so it ends only when completed or cleared, or when the
+  recording stops.
+
+| Attribute | Source |
+|-----------|--------|
+| `agentsight.plan.steps` and `.completed` / `.in_progress` / `.pending` | step counts of the last update |
+| `agentsight.plan.updates` | plan updates the span covers |
+| `agentsight.session.id` | agent session id, when known |
+
+The step text is never put on the `plan` span; it is exported only with the
+opt-in tool arguments.
+
 ## How it works
 
 ```
@@ -161,7 +235,9 @@ JSON still emit a span with the request attributes and HTTP status.
 
 - OTLP/**HTTP** only (the standard collector receiver). For a remote collector
   behind TLS, run a local collector and let it forward upstream.
-- Agent, workflow and plan spans (`invoke_agent`, `invoke_workflow`, `plan`)
-  are not emitted yet; AgentSight-specific provenance stays in AgentSight rows.
+- Workflow spans (`invoke_workflow`) are not emitted: the capture has no
+  workflow lifecycle to map them from yet. `plan` is an AgentSight span name;
+  the GenAI conventions define no plan operation.
+  AgentSight-specific provenance stays in AgentSight rows.
 - The GenAI conventions are still experimental; attribute names track the
   current spec.
