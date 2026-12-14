@@ -49,11 +49,13 @@ Objects are named
 
 ```text
 <prefix>/<capture name>/<first 16 hex of sha256>.db[.gz]
-<prefix>/<capture name>/<first 16 hex of sha256>.snapshot.json[.gz]
+<prefix>/<capture name>/<same hash>.snapshot.json[.gz]
 ```
 
 where the capture name is the database file name without `.db`. The hash is
-taken over the uploaded bytes, so the name is deterministic:
+taken over the uploaded database bytes, so the name is deterministic. The
+snapshot is built from that same database copy and shares its hash; its own
+bytes differ between runs because it records when it was generated:
 
 - Running the command again for the same capture targets the same key. If an
   object of the same size is already there, the upload is skipped and the

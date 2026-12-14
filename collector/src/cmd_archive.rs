@@ -10,12 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::model::SnapshotOptions;
-use bytes::Bytes;
 use clap::ValueEnum;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    Attribute, Attributes, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, WriteMultipart,
+    Attribute, Attributes, ObjectStore, PutMultipartOptions, PutOptions, PutPayload,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -26,7 +25,6 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Files up to this size go up in one PUT; larger ones in parts of this size.
 const UPLOAD_CHUNK: usize = 8 * 1024 * 1024;
-const UPLOAD_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum SseArg {
@@ -238,36 +236,96 @@ async fn upload_file(
         attributes,
         ..PutMultipartOptions::default()
     };
-    let upload = store
+    let mut upload = store
         .put_multipart_opts(&path, opts)
         .await
         .map_err(|e| describe_store_error("starting upload of", url, e))?;
-    let mut writer = WriteMultipart::new_with_chunk_size(upload, UPLOAD_CHUNK);
     let mut input = std::fs::File::open(file)?;
-    let mut buf = vec![0u8; UPLOAD_CHUNK];
     let sent: Result<(), BoxError> = async {
         loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
+            // Every part but the last must be a full chunk (S3 needs >= 5 MiB).
+            let mut chunk = Vec::with_capacity(UPLOAD_CHUNK);
+            (&mut input)
+                .take(UPLOAD_CHUNK as u64)
+                .read_to_end(&mut chunk)?;
+            if chunk.is_empty() {
                 break;
             }
-            writer.wait_for_capacity(UPLOAD_CONCURRENCY).await?;
-            writer.put(Bytes::copy_from_slice(&buf[..n]));
+            upload
+                .put_part(PutPayload::from(chunk))
+                .await
+                .map_err(|e| describe_store_error("uploading", url, e))?;
         }
+        upload
+            .complete()
+            .await
+            .map_err(|e| describe_store_error("completing upload of", url, e))?;
         Ok(())
     }
     .await;
     if let Err(err) = sent {
         // Abort the unfinished multipart upload so its parts are not left
         // behind; the next attempt starts again at the same key.
-        let _ = writer.abort().await;
-        return Err(format!("uploading {url} failed: {err}").into());
+        let _ = upload.abort().await;
+        return Err(err);
     }
-    writer
-        .finish()
-        .await
-        .map_err(|e| describe_store_error("completing upload of", url, e))?;
     Ok(true)
+}
+
+/// Write the `report export` snapshot of the database copy at `db`.
+fn write_snapshot(db: &Path, capture: &str, audit_limit: usize) -> Result<PathBuf, BoxError> {
+    let view = load_agentsight_view(Some(&db.to_string_lossy()))?;
+    let snapshot = view.export_snapshot(SnapshotOptions { audit_limit });
+    let json_path = db.with_file_name(format!("{capture}.snapshot.json"));
+    let mut out = std::fs::File::create(&json_path)?;
+    serde_json::to_writer_pretty(&mut out, &snapshot)?;
+    out.write_all(b"\n")?;
+    out.sync_all()?;
+    Ok(json_path)
+}
+
+/// (file, key suffix, content type, hash that names the key)
+type PreparedFile = (PathBuf, &'static str, &'static str, String);
+
+/// Copy the database (and write its snapshot) into `work`, ready to upload.
+fn prepare_files(
+    db: &Path,
+    capture: &str,
+    work: &Path,
+    gzip: bool,
+    snapshot: bool,
+    audit_limit: usize,
+) -> Result<Vec<PreparedFile>, BoxError> {
+    let copy = work.join(format!("{capture}.db"));
+    consistent_copy(db, &copy)?;
+    // Build the snapshot from the same consistent copy, before it is gzipped.
+    let snapshot = if snapshot {
+        Some(write_snapshot(&copy, capture, audit_limit)?)
+    } else {
+        None
+    };
+
+    let (db_suffix, db_type) = if gzip {
+        (".db.gz", "application/gzip")
+    } else {
+        (".db", "application/vnd.sqlite3")
+    };
+    let db_file = maybe_gzip(copy, gzip)?;
+    let (db_sha, _) = sha256_file(&db_file)?;
+    let mut files: Vec<PreparedFile> = vec![(db_file, db_suffix, db_type, db_sha.clone())];
+    if let Some(json_path) = snapshot {
+        let (suffix, content_type) = if gzip {
+            (".snapshot.json.gz", "application/gzip")
+        } else {
+            (".snapshot.json", "application/json")
+        };
+        // The snapshot carries its own `generated_at`, so its bytes differ on
+        // every run. Name it by the database it was built from, so a rerun
+        // targets the same key instead of adding another snapshot.
+        files.push((maybe_gzip(json_path, gzip)?, suffix, content_type, db_sha));
+    }
+
+    Ok(files)
 }
 
 pub(crate) async fn run_archive(opts: ArchiveOptions) -> Result<(), BoxError> {
@@ -277,43 +335,18 @@ pub(crate) async fn run_archive(opts: ArchiveOptions) -> Result<(), BoxError> {
     let store = build_store(&opts, &dest.bucket)?;
     let work = tempfile::tempdir()?;
 
-    let mut files: Vec<(PathBuf, &str, &str)> = Vec::new();
-    let copy = work.path().join(format!("{capture}.db"));
-    consistent_copy(&db, &copy)?;
-    let db_suffix = if opts.gzip { ".db.gz" } else { ".db" };
-    let db_type = if opts.gzip {
-        "application/gzip"
-    } else {
-        "application/vnd.sqlite3"
-    };
-    files.push((maybe_gzip(copy.clone(), opts.gzip)?, db_suffix, db_type));
+    let files = prepare_files(
+        &db,
+        &capture,
+        work.path(),
+        opts.gzip,
+        opts.snapshot,
+        opts.audit_limit,
+    )?;
 
-    if opts.snapshot {
-        let view = load_agentsight_view(Some(&opts.db))?;
-        let snapshot = view.export_snapshot(SnapshotOptions {
-            audit_limit: opts.audit_limit,
-        });
-        let json_path = work.path().join(format!("{capture}.snapshot.json"));
-        let mut out = std::fs::File::create(&json_path)?;
-        serde_json::to_writer_pretty(&mut out, &snapshot)?;
-        out.write_all(b"\n")?;
-        out.sync_all()?;
-        let suffix = if opts.gzip {
-            ".snapshot.json.gz"
-        } else {
-            ".snapshot.json"
-        };
-        let content_type = if opts.gzip {
-            "application/gzip"
-        } else {
-            "application/json"
-        };
-        files.push((maybe_gzip(json_path, opts.gzip)?, suffix, content_type));
-    }
-
-    for (file, suffix, content_type) in files {
+    for (file, suffix, content_type, key_sha) in files {
         let (sha, size) = sha256_file(&file)?;
-        let key = object_key(&dest.prefix, &capture, &sha, suffix);
+        let key = object_key(&dest.prefix, &capture, &key_sha, suffix);
         let url = format!("s3://{}/{}", dest.bucket, key);
         let uploaded = upload_file(&store, &key, &file, content_type, size, &url).await?;
         let mut stdout = tokio::io::stdout();
@@ -486,5 +519,30 @@ mod tests {
             .unwrap();
         assert_eq!(got.len(), data.len());
         assert!(got[..] == data[..]);
+    }
+
+    #[test]
+    fn snapshot_is_keyed_by_its_database_so_reruns_reuse_the_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("agentsight-20261214-010203.db");
+        drop(crate::sinks::sqlite::SqliteStore::open(&db).unwrap());
+        let capture = capture_name(&db);
+        for gzip in [false, true] {
+            let first_dir = tempfile::tempdir().unwrap();
+            let second_dir = tempfile::tempdir().unwrap();
+            let first = prepare_files(&db, &capture, first_dir.path(), gzip, true, 10).unwrap();
+            let second = prepare_files(&db, &capture, second_dir.path(), gzip, true, 10).unwrap();
+            assert_eq!(first.len(), 2);
+            // The snapshot embeds generated_at, so its own bytes may differ
+            // between runs; its key must not.
+            assert_eq!(first[1].3, first[0].3);
+            let keys = |files: &[PreparedFile]| {
+                files
+                    .iter()
+                    .map(|(_, suffix, _, sha)| object_key("p", &capture, sha, suffix))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(keys(&first), keys(&second));
+        }
     }
 }
