@@ -140,7 +140,7 @@ direction, and HTTP/1 pending request queues at 1,024. Materialization retains
 at most 16,384 pending exchanges with a
 five-minute expiry. Exceeding limits produces terminal evidence rather than a
 successful association. Stage 3 drains uncompressed SSE incrementally, allowing
-the overall response to exceed the HTTP whole-message bound, but a single
-HTTP/1 transfer chunk still needs complete framing within the buffer. SSE has
+the overall response, and a single HTTP/1 transfer chunk within it, to exceed
+the HTTP whole-message bound. SSE has
 its own [retention limits and partial-result contract](sse-aggregation.md);
 large/long-running or interrupted calls can still be partial or unlinked.
