@@ -36,6 +36,11 @@ AgentSight runs `limactl shell <vm> -- sudo -n <probe> ... --trace-fs
 --trace-net` and reads the probe's JSON lines exactly as it does on Linux. The
 status line names the VM.
 
+PIDs in the VM have nothing to do with PIDs on the Mac, so VM events are never
+added to a host row. Each process tree in the VM that produced events gets a
+row of its own, named after its top-most process and the VM (for example
+`claude (Lima VM default)`), with no PID, CPU or memory columns.
+
 ## Notes
 
 - `--comm` is passed to the probe and matches process names in the VM.

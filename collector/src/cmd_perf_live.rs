@@ -90,6 +90,7 @@ struct LiveCaptureState {
     root_start_identity: Option<u64>,
     root_comm: Option<String>,
     root_exited: bool,
+    guest_label: Option<String>,
 }
 
 impl Default for LiveCaptureState {
@@ -125,6 +126,7 @@ impl Default for LiveCaptureState {
             root_start_identity: None,
             root_comm: None,
             root_exited: false,
+            guest_label: None,
         }
     }
 }
@@ -199,6 +201,7 @@ impl LiveCapture {
         )
         .with_root_identity(state.root_pid, state.root_start_identity)
         .with_root_evidence(state.root_comm.clone(), state.root_exited)
+        .with_guest(state.guest_label.clone())
     }
 
     pub(crate) fn status_note(&self) -> Option<String> {
@@ -306,7 +309,10 @@ async fn start_lima_live_capture(
             ));
         }
     };
-    let state = Arc::new(Mutex::new(LiveCaptureState::default()));
+    let state = Arc::new(Mutex::new(LiveCaptureState {
+        guest_label: Some(format!("Lima VM {}", config.vm)),
+        ..LiveCaptureState::default()
+    }));
     let state_for_task = Arc::clone(&state);
     let handle = tokio::spawn(async move {
         consume_live_capture_stream(stream, state_for_task).await;
