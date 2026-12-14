@@ -8,7 +8,12 @@ use async_trait::async_trait;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use futures::stream::StreamExt;
 use serde_json::{Value, json};
-use std::io::{Cursor, Read};
+use std::collections::HashMap;
+use std::io::{Cursor, Read, Write};
+
+/// Most compressed SSE responses decoded at once; past it the oldest decoder
+/// is dropped.
+const MAX_STREAM_DECODERS: usize = 1024;
 
 #[derive(Default)]
 pub struct HTTPDecompressor;
@@ -71,8 +76,165 @@ impl HTTPDecompressor {
 #[async_trait]
 impl Analyzer for HTTPDecompressor {
     async fn process(&mut self, stream: EventStream) -> Result<EventStream, AnalyzerError> {
-        let processed = stream.map(Self::process_event);
+        let mut chunks = ChunkDecoders::default();
+        let processed = stream.map(move |event| chunks.process_event(event));
         Ok(Box::pin(processed))
+    }
+}
+
+/// Decodes compressed SSE bodies that the HTTP parser streams as
+/// `response_chunk` events, one decoder per `http_exchange_id`.
+#[derive(Default)]
+struct ChunkDecoders {
+    decoders: HashMap<String, (u64, Option<StreamDecoder>)>,
+    next_seq: u64,
+}
+
+enum StreamDecoder {
+    Gzip(flate2::write::GzDecoder<Vec<u8>>),
+    Zlib(flate2::write::ZlibDecoder<Vec<u8>>),
+    Deflate(flate2::write::DeflateDecoder<Vec<u8>>),
+    Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
+    Zstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
+}
+
+impl StreamDecoder {
+    /// `first` is the start of the compressed body; it tells a zlib-wrapped
+    /// `deflate` body from a raw one, as the whole-body path does by trying.
+    fn new(encoding: &str, first: &[u8]) -> Option<Self> {
+        Some(match encoding {
+            "gzip" | "x-gzip" => Self::Gzip(flate2::write::GzDecoder::new(Vec::new())),
+            "deflate" if is_zlib_header(first) => {
+                Self::Zlib(flate2::write::ZlibDecoder::new(Vec::new()))
+            }
+            "deflate" => Self::Deflate(flate2::write::DeflateDecoder::new(Vec::new())),
+            "br" | "brotli" => {
+                Self::Brotli(Box::new(brotli::DecompressorWriter::new(Vec::new(), 4096)))
+            }
+            "zstd" | "zstandard" => Self::Zstd(zstd::stream::write::Decoder::new(Vec::new()).ok()?),
+            _ => return None,
+        })
+    }
+
+    /// Feeds compressed bytes and returns the bytes decoded so far.
+    fn feed(&mut self, bytes: &[u8], end: bool) -> std::io::Result<Vec<u8>> {
+        fn run<W: Write>(writer: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+            writer.write_all(bytes)?;
+            writer.flush()
+        }
+        match self {
+            Self::Gzip(decoder) => {
+                run(decoder, bytes)?;
+                if end {
+                    decoder.try_finish()?;
+                }
+                Ok(std::mem::take(decoder.get_mut()))
+            }
+            Self::Zlib(decoder) => {
+                run(decoder, bytes)?;
+                if end {
+                    decoder.try_finish()?;
+                }
+                Ok(std::mem::take(decoder.get_mut()))
+            }
+            Self::Deflate(decoder) => {
+                run(decoder, bytes)?;
+                if end {
+                    decoder.try_finish()?;
+                }
+                Ok(std::mem::take(decoder.get_mut()))
+            }
+            Self::Brotli(decoder) => {
+                run(decoder.as_mut(), bytes)?;
+                Ok(std::mem::take(decoder.get_mut()))
+            }
+            Self::Zstd(decoder) => {
+                run(decoder, bytes)?;
+                Ok(std::mem::take(decoder.get_mut()))
+            }
+        }
+    }
+}
+
+fn is_zlib_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 2
+        && bytes[0] & 0x0f == 8
+        && (u16::from(bytes[0]) << 8 | u16::from(bytes[1])) % 31 == 0
+}
+
+impl ChunkDecoders {
+    fn process_event(&mut self, mut event: Event) -> Event {
+        let exchange_id = event.data["http_exchange_id"].as_str().map(str::to_string);
+        if event.source == "http_correlation" {
+            if let Some(id) = exchange_id {
+                self.decoders.remove(&id);
+            }
+            return event;
+        }
+        if event.source != "http_parser"
+            || event.data.get("message_type").and_then(Value::as_str) != Some("response_chunk")
+        {
+            return HTTPDecompressor::process_event(event);
+        }
+        let (Some(id), Some(encoding)) = (exchange_id, content_encoding(&event.data)) else {
+            return event;
+        };
+        let payload = http_body_bytes(&event.data).unwrap_or_default();
+        let end = event.data["end_stream"] == true;
+        let decoded = if payload.is_empty() && !end {
+            Ok(Vec::new())
+        } else {
+            if !self.decoders.contains_key(&id) {
+                if self.decoders.len() >= MAX_STREAM_DECODERS
+                    && let Some(oldest) = self
+                        .decoders
+                        .iter()
+                        .min_by_key(|(_, (seq, _))| *seq)
+                        .map(|(id, _)| id.clone())
+                {
+                    // Its later chunks start a decoder mid-stream, which
+                    // fails on them instead of producing text.
+                    self.decoders.remove(&oldest);
+                }
+                self.next_seq += 1;
+                let decoder = StreamDecoder::new(&encoding, &payload);
+                self.decoders.insert(id.clone(), (self.next_seq, decoder));
+            }
+            let (_, decoder) = self.decoders.get_mut(&id).expect("inserted above");
+            let decoded = match decoder.as_mut() {
+                Some(decoder) => decoder.feed(&payload, end),
+                None => Err(std::io::Error::other("decoder unavailable")),
+            };
+            if decoded.is_err() {
+                *decoder = None;
+            }
+            if end {
+                self.decoders.remove(&id);
+            }
+            decoded
+        };
+        let decoded = match decoded {
+            Ok(decoded) => decoded,
+            Err(_) => {
+                // The compressed bytes cannot be turned into SSE text; keep
+                // them out of the body rather than parse them as SSE.
+                event.data["decompression_error"] = Value::Bool(true);
+                Vec::new()
+            }
+        };
+        event.data["body"] = Value::String(String::from_utf8_lossy(&decoded).to_string());
+        event.data["body_hex"] = Value::String(hex::encode(&decoded));
+        event.data["has_body"] = Value::Bool(!decoded.is_empty());
+        event.data["content_length"] = json!(decoded.len());
+        event.data["decompressed"] = Value::Bool(true);
+        event.data["original_content_encoding"] = Value::String(encoding);
+        if let Some(headers) = event.data.get_mut("headers").and_then(Value::as_object_mut) {
+            headers.retain(|key, _| {
+                !key.eq_ignore_ascii_case("content-encoding")
+                    && !key.eq_ignore_ascii_case("content-length")
+            });
+        }
+        event
     }
 }
 
@@ -285,6 +447,115 @@ mod tests {
 
         assert!(event.data.get("decompressed").is_none());
         assert_eq!(event.data["headers"]["content-encoding"], "gzip");
+    }
+
+    fn sse_chunk(id: &str, encoding: &str, payload: &[u8], end: bool) -> Event {
+        Event::new(
+            "http_parser".to_string(),
+            123,
+            "agent".to_string(),
+            json!({
+                "message_type": "response_chunk",
+                "http_exchange_id": id,
+                "headers": {
+                    "content-encoding": encoding,
+                    "content-type": "text/event-stream"
+                },
+                "body": bytes_to_http_body_string(payload),
+                "body_hex": hex::encode(payload),
+                "end_stream": end,
+            }),
+        )
+    }
+
+    /// Compresses two SSE events with a flush after each, as a streaming
+    /// server does, and returns the compressed bytes cut after each flush.
+    fn flushed_stream(encoding: &str) -> Vec<Vec<u8>> {
+        let events: [&[u8]; 2] = [b"data: {\"n\":1}\n\n", b"data: {\"n\":2}\n\n"];
+        let mut out = Vec::new();
+        let mut cuts = Vec::new();
+        match encoding {
+            "gzip" => {
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+                for event in events {
+                    encoder.write_all(event).unwrap();
+                    encoder.flush().unwrap();
+                    cuts.push(encoder.get_ref().len());
+                }
+                out = encoder.finish().unwrap();
+            }
+            "deflate" => {
+                let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+                for event in events {
+                    encoder.write_all(event).unwrap();
+                    encoder.flush().unwrap();
+                    cuts.push(encoder.get_ref().len());
+                }
+                out = encoder.finish().unwrap();
+            }
+            "br" => {
+                let mut encoder = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+                for event in events {
+                    encoder.write_all(event).unwrap();
+                    encoder.flush().unwrap();
+                    cuts.push(encoder.get_ref().len());
+                }
+                drop(encoder);
+            }
+            "zstd" => {
+                let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+                for event in events {
+                    encoder.write_all(event).unwrap();
+                    encoder.flush().unwrap();
+                    cuts.push(encoder.get_ref().len());
+                }
+                out = encoder.finish().unwrap();
+            }
+            _ => unreachable!(),
+        }
+        vec![
+            out[..cuts[0]].to_vec(),
+            out[cuts[0]..cuts[1]].to_vec(),
+            out[cuts[1]..].to_vec(),
+        ]
+    }
+
+    #[test]
+    fn decodes_compressed_sse_chunks_as_they_arrive() {
+        for encoding in ["gzip", "deflate", "br", "zstd"] {
+            let pieces = flushed_stream(encoding);
+            let mut decoders = ChunkDecoders::default();
+            let mut bodies = Vec::new();
+            for (index, piece) in pieces.iter().enumerate() {
+                let event = decoders.process_event(sse_chunk(
+                    "x-1",
+                    encoding,
+                    piece,
+                    index == pieces.len() - 1,
+                ));
+                assert!(
+                    event.data.get("decompression_error").is_none(),
+                    "{encoding}"
+                );
+                assert!(event.data["headers"].get("content-encoding").is_none());
+                bodies.push(event.data["body"].as_str().unwrap().to_string());
+            }
+            // Each event is readable as soon as its flushed bytes arrive.
+            assert_eq!(bodies[0], "data: {\"n\":1}\n\n", "{encoding}");
+            assert_eq!(bodies[1], "data: {\"n\":2}\n\n", "{encoding}");
+            assert_eq!(bodies[2], "", "{encoding}");
+            assert!(decoders.decoders.is_empty(), "{encoding}");
+        }
+    }
+
+    #[test]
+    fn corrupt_compressed_chunk_is_kept_out_of_the_body() {
+        let mut decoders = ChunkDecoders::default();
+        let event = decoders.process_event(sse_chunk("x-1", "gzip", b"not gzip at all", false));
+        assert_eq!(event.data["decompression_error"], true);
+        assert_eq!(event.data["body"], "");
+        let event = decoders.process_event(sse_chunk("x-1", "gzip", b"more", false));
+        assert_eq!(event.data["decompression_error"], true);
     }
 
     #[test]

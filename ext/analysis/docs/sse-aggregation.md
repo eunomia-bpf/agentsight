@@ -11,7 +11,8 @@ TLS fragments -> connection-aware HTTPParser -> HTTPDecompressor
 ```
 
 For known transport identities (`correlation_version=2`), uncompressed
-`text/event-stream` responses are emitted as `source="http_parser"`,
+`text/event-stream` responses, and ones with a single `gzip`, `deflate`, `br`
+or `zstd` content coding, are emitted as `source="http_parser"`,
 `message_type="response_chunk"`. HTTP/1.1 uses the pending request's exchange
 ID until the response ends. HTTP/2 uses the connection and stream's exchange
 ID. One TLS read can produce several body chunks; a body chunk can also require
@@ -97,8 +98,13 @@ the HTTP exchange, not from matching provider IDs.
 - HTTP/1 transfer chunks still need valid complete framing within the existing
   1 MiB per-direction buffer. The total SSE body can exceed that HTTP buffer
   as completed transfer chunks are drained. HTTP/2 DATA is drained per frame.
-- Compressed SSE keeps the existing bounded whole-HTTP-body/decompression path;
-  incremental gzip/brotli/zstd decompression is not introduced here.
+- Compressed SSE chunks carry the compressed bytes out of the HTTP parser.
+  `HTTPDecompressor` keeps one streaming decoder per `http_exchange_id` (at
+  most 1,024 at once) and replaces each chunk's body with the bytes decoded so
+  far, marked `decompressed` with `original_content_encoding`. A chunk that
+  cannot be decoded gets an empty body and `decompression_error: true`, and so
+  do the later chunks of that exchange. Other codings, or several stacked
+  codings, keep the whole-HTTP-body path.
 - Events without complete transport identity keep the existing raw/legacy SSE
   routing and heuristic lifetime rules. The new completion/bounds contract is
   for protocol-bound responses, not a promise of exact legacy reconstruction.
