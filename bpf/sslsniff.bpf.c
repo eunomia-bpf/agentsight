@@ -107,11 +107,13 @@ struct rustls_iovec {
 };
 
 /* rustls::msgs::message::OutboundChunks is passed indirectly by the Rust ABI.
- * Single stores { 0, data, len }; Multiple stores
- * { chunk_count, data, start, end }. */
+ * Multiple { chunks: &[&[u8]], start, end } stores { chunks_ptr, chunk_count,
+ * start, end }. Single(&[u8]) uses the null niche of chunks_ptr and stores
+ * { 0, data, len }. rustls' own OutboundChunks::copy_to_vec in Codex 0.172
+ * reads the chunk array from +0 and the count from +8. */
 struct rustls_outbound_chunks {
-    size_t count;
-    const void *data;
+    const void *chunks;
+    __u64 data_or_count;
     size_t start_or_len;
     size_t end;
 };
@@ -313,15 +315,17 @@ int BPF_UPROBE(probe_rustls_buffer_plaintext, void *state,
     if (bpf_probe_read_user(&outbound, sizeof(outbound), chunks))
         return 0;
 
-    if (outbound.count == 0) {
+    if (!outbound.chunks) {
+        const void *single = (const void *)outbound.data_or_count;
+
         total = outbound.start_or_len;
-        if (!outbound.data || total == 0)
+        if (!single || total == 0)
             return 0;
         copied = clamp_probe_size(total, GROK_MAX_CAPTURE_SIZE);
         struct probe_SSL_data_t *data = reserve_event();
         if (!data)
             return 0;
-        if (bpf_probe_read_user(data->buf, copied, outbound.data)) {
+        if (bpf_probe_read_user(data->buf, copied, single)) {
             submit_rustls_write(data, pid, tid, uid, (u64)state, total, 0);
             return 0;
         }
@@ -331,7 +335,8 @@ int BPF_UPROBE(probe_rustls_buffer_plaintext, void *state,
 
     /* PlaintextSink constructs Multiple with start=0 and end=total length.
      * Skip any other layout instead of risking a shifted capture. */
-    if (!outbound.data || outbound.start_or_len != 0 || outbound.end == 0)
+    if (outbound.data_or_count == 0 || outbound.start_or_len != 0
+        || outbound.end == 0)
         return 0;
     total = outbound.end;
 
@@ -343,10 +348,10 @@ int BPF_UPROBE(probe_rustls_buffer_plaintext, void *state,
     for (int i = 0; i < MAX_GROK_IOVECS; i++) {
         struct rustls_iovec iovec = {};
 
-        if ((size_t)i >= outbound.count)
+        if ((__u64)i >= outbound.data_or_count)
             break;
         if (bpf_probe_read_user(&iovec, sizeof(iovec),
-                                &((const struct rustls_iovec *)outbound.data)[i]))
+                                &((const struct rustls_iovec *)outbound.chunks)[i]))
             break;
         if (inspected_total > total || iovec.len > total - inspected_total) {
             copied = 0;

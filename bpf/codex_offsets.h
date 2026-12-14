@@ -80,9 +80,10 @@ static const uint8_t codex_rustls_buffer_plaintext_sentinel[] = {
  * type, giving several identical copies that differ only in the indirect
  * call target; every copy is validated and hooked. The probe's
  * rustls_outbound_chunks view matches the reads at the top of the function:
- * count at [rsi], data at [rsi+8], start_or_len at [rsi+0x10], end at
- * [rsi+0x18]. The prefix therefore covers the prologue through the first
- * branch, which includes all four of those loads.
+ * chunks pointer (0 for Single) at [rsi], Single data or Multiple chunk count
+ * at [rsi+8], start_or_len at [rsi+0x10], end at [rsi+0x18]. The prefix
+ * therefore covers the prologue through the first branch, which includes all
+ * four of those loads.
  */
 static const uint8_t codex_rustls_buffer_plaintext_v2_prefix[] = {
 	0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
