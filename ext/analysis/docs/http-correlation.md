@@ -89,8 +89,11 @@ prefix that was seen (start line, parsed headers, body prefix) with
 `truncated`. Requests still enter the exchange FIFO, so their responses pair
 normally. When the message has a declared Content-Length and the record reports
 how many bytes it lost (`bytes_lost`), the parser discards exactly the rest of
-that body and the connection stays usable for later requests. Otherwise (chunked
-or close-delimited framing, an unreported or too-large loss, a loss that left no
+that body and the connection stays usable for later requests. A chunked message
+that passes the 1 MiB cap with nothing lost is followed the same way: the rest
+of its body is discarded chunk by chunk up to the zero chunk and its trailers.
+Otherwise (chunked framing with lost bytes, close-delimited framing, an
+unreported or too-large loss, a loss that left no
 visible message start) the framing cannot be realigned: the connection's
 pending exchanges are terminated as `truncated` and matching stops until the
 connection is retired. Non-HTTP/1 protocols (HTTP/2 frames, WebSocket
@@ -134,8 +137,9 @@ from TLS handles alone. A new opaque ID is not proof of a new TCP connection.
 State is bounded: 1,024 active connections, 1,024 HTTP/2 streams/pending header
 blocks per connection, 64 KiB header blocks, 1 MiB HTTP/2 bodies, and a 1 MiB
 HTTP/1 message prefix per direction (beyond it the message is emitted with
-`body_truncated`; a chunked or close-delimited message over the cap cannot be
-realigned and stops matching the connection). Buffered fragment provenance is capped at 4,096 entries per
+`body_truncated`; a Content-Length or chunked message over the cap is skipped
+to its end, a close-delimited one cannot be realigned and stops matching the
+connection). Buffered fragment provenance is capped at 4,096 entries per
 direction, and HTTP/1 pending request queues at 1,024. Materialization retains
 at most 16,384 pending exchanges with a
 five-minute expiry. Exceeding limits produces terminal evidence rather than a
