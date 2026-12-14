@@ -90,13 +90,17 @@ prefix that was seen (start line, parsed headers, body prefix) with
 normally. When the message has a declared Content-Length and the record reports
 how many bytes it lost (`bytes_lost`), the parser discards exactly the rest of
 that body and the connection stays usable for later requests. A chunked message
-that passes the 1 MiB cap with nothing lost is followed the same way: the rest
-of its body is discarded chunk by chunk up to the zero chunk and its trailers.
-Otherwise (chunked framing with lost bytes, close-delimited framing, an
-unreported or too-large loss, a loss that left no
-visible message start) the framing cannot be realigned: the connection's
-pending exchanges are terminated as `truncated` and matching stops until the
-connection is retired. Non-HTTP/1 protocols (HTTP/2 frames, WebSocket
+that passes the 1 MiB cap is followed the same way: the rest of its body is
+discarded chunk by chunk up to the zero chunk and its trailers. That also holds
+when the record reports how many bytes it lost and they all fall inside one
+chunk's data, because no chunk-size line can be among them.
+Otherwise (a chunked loss that may cover a chunk-size line, an unreported or
+too-large loss, a loss that left no visible message start) the framing cannot
+be realigned: the connection's pending exchanges are terminated as `truncated`
+and matching stops until the connection is retired. A close-delimited response
+also stops matching once it is cut or passes the cap; nothing is lost by that,
+because its body runs to the close and no later exchange can follow it on the
+same connection. Non-HTTP/1 protocols (HTTP/2 frames, WebSocket
 compression state) stop matching on any truncated record.
 
 The ring-buffer failure counter is tracer-wide. A changed counter, including
@@ -138,8 +142,7 @@ State is bounded: 1,024 active connections, 1,024 HTTP/2 streams/pending header
 blocks per connection, 64 KiB header blocks, 1 MiB HTTP/2 bodies, and a 1 MiB
 HTTP/1 message prefix per direction (beyond it the message is emitted with
 `body_truncated`; a Content-Length or chunked message over the cap is skipped
-to its end, a close-delimited one cannot be realigned and stops matching the
-connection). Buffered fragment provenance is capped at 4,096 entries per
+to its end, and a close-delimited one runs to the connection's close). Buffered fragment provenance is capped at 4,096 entries per
 direction, and HTTP/1 pending request queues at 1,024. Materialization retains
 at most 16,384 pending exchanges with a
 five-minute expiry. Exceeding limits produces terminal evidence rather than a

@@ -917,18 +917,26 @@ impl HTTP1ConnectionState {
         // The rest of a chunked body that was already emitted truncated is
         // discarded by following its framing up to the end of the message.
         if let Some(state) = chunked_skip.as_mut() {
-            if truncated {
-                // The lost bytes may hold chunk framing.
-                *chunked_skip = None;
-                outcome.unreliable = Some("truncated");
-                return Some(outcome);
-            }
             match state.feed(bytes) {
+                ChunkedSkipStep::Done(_) if truncated => {
+                    // The message ended inside the kept bytes, so the lost
+                    // bytes belong to whatever came after it.
+                    *chunked_skip = None;
+                    outcome.unreliable = Some("truncated");
+                    return Some(outcome);
+                }
                 ChunkedSkipStep::Done(consumed) => {
                     *chunked_skip = None;
                     bytes = &bytes[consumed..];
                 }
-                ChunkedSkipStep::More => return Some(outcome),
+                ChunkedSkipStep::More => {
+                    if truncated && !bytes_lost.is_some_and(|lost| state.lose(lost)) {
+                        // The lost bytes may hold chunk framing.
+                        *chunked_skip = None;
+                        outcome.unreliable = Some("truncated");
+                    }
+                    return Some(outcome);
+                }
                 ChunkedSkipStep::Malformed => {
                     *chunked_skip = None;
                     outcome.unreliable = Some("protocol_error");
@@ -1107,13 +1115,19 @@ impl HTTP1ConnectionState {
         }
         let framing = http1_partial_framing(buffer);
         let have = buffer.len();
-        // Over the cap with nothing lost, a chunked body can still be
-        // followed to its end: start from the body bytes already buffered.
+        // A chunked body can still be followed to its end when nothing was
+        // lost, or when the lost bytes fall inside one chunk's data: start
+        // from the body bytes already buffered.
         let chunked_state = match framing {
-            PartialFraming::Chunked { body_start } if !truncated => {
+            PartialFraming::Chunked { body_start } => {
                 let mut state = ChunkedSkip::default();
                 match state.feed(&buffer[body_start..]) {
-                    ChunkedSkipStep::More => Some(state),
+                    ChunkedSkipStep::More
+                        if !truncated || bytes_lost.is_some_and(|lost| state.lose(lost)) =>
+                    {
+                        Some(state)
+                    }
+                    ChunkedSkipStep::More => None,
                     // A complete message would have been scanned as one.
                     ChunkedSkipStep::Done(_) | ChunkedSkipStep::Malformed => None,
                 }
@@ -1692,6 +1706,21 @@ impl ChunkedSkip {
             self.line.clear();
         }
         ChunkedSkipStep::More
+    }
+
+    /// Accounts for `lost` bytes that followed the bytes fed so far and were
+    /// never seen. That only keeps the framing aligned when they all fall
+    /// inside the current chunk's data; otherwise they may have held a
+    /// chunk-size line, and this returns false.
+    fn lose(&mut self, lost: usize) -> bool {
+        if lost == 0 {
+            return true;
+        }
+        if lost > self.data {
+            return false;
+        }
+        self.data -= lost;
+        true
     }
 }
 
@@ -4901,6 +4930,146 @@ Content-Length: {}\r\n\r\n{body}",
                 .all(|event| event.source != "http_correlation"),
             "the connection must keep matching: {output:#?}"
         );
+    }
+
+    #[tokio::test]
+    async fn chunked_response_realigns_after_loss_inside_chunk_data() {
+        // The first record of a chunked reply was cut inside the capture, and
+        // the lost bytes all fall inside the first chunk's data. The rest of
+        // that chunk (which looks like a response) and the zero chunk are
+        // followed by their framing, and the next exchange still pairs.
+        let request = |path: &str| {
+            format!("POST {path} HTTP/1.1\r\nHost: api.test\r\nContent-Length: 2\r\n\r\n{{}}")
+                .into_bytes()
+        };
+        let chunk_len = 300_000;
+        let mut first = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        first.extend(format!("{chunk_len:x}\r\n").into_bytes());
+        first.extend(vec![b'a'; 2000]);
+        let lost = 100_000;
+        let mut rest = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno".to_vec();
+        rest.resize(chunk_len - 2000 - lost, b'b');
+        rest.extend(b"\r\n0\r\n\r\n");
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let output = run_parser(vec![
+            ssl_event(1, "WRITE/SEND", request("/v1/big")),
+            cut_record(ssl_event(2, "READ/RECV", first), lost),
+            ssl_event(3, "READ/RECV", rest),
+            ssl_event(4, "WRITE/SEND", request("/v1/next")),
+            ssl_event(5, "READ/RECV", ok),
+        ])
+        .await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 4, "{output:#?}");
+        assert_eq!(parsed[1].data["body_truncated"], true);
+        assert_eq!(
+            parsed[1].data["body_truncation_reason"],
+            "capture_truncated"
+        );
+        assert_eq!(parsed[2].data["path"], "/v1/next");
+        assert_eq!(parsed[3].data["body"], "ok");
+        assert_eq!(
+            parsed[2].data["http_exchange_id"],
+            parsed[3].data["http_exchange_id"]
+        );
+        assert!(
+            output
+                .iter()
+                .all(|event| event.source != "http_correlation"),
+            "the connection must keep matching: {output:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_skip_survives_a_later_loss_inside_chunk_data() {
+        // A reply over the cap is being followed by its framing when a later
+        // record is cut inside chunk data.
+        let header = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let chunk_len = 1_500_000;
+        let mut first = header.to_vec();
+        first.extend(format!("{chunk_len:x}\r\n").into_bytes());
+        first.extend(vec![b'a'; 1_100_000]);
+        let lost = 300_000;
+        let cut = cut_record(ssl_event(3, "READ/RECV", vec![b'b'; 50_000]), lost);
+        let mut tail = vec![b'c'; chunk_len - 1_100_000 - 50_000 - lost];
+        tail.extend(b"\r\n0\r\n\r\n");
+        let output = run_parser(vec![
+            ssl_event(
+                1,
+                "WRITE/SEND",
+                b"GET /big HTTP/1.1\r\nHost: api.test\r\n\r\n".to_vec(),
+            ),
+            ssl_event(2, "READ/RECV", first),
+            cut,
+            ssl_event(4, "READ/RECV", tail),
+            ssl_event(
+                5,
+                "WRITE/SEND",
+                b"GET /next HTTP/1.1\r\nHost: api.test\r\n\r\n".to_vec(),
+            ),
+            ssl_event(
+                6,
+                "READ/RECV",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            ),
+        ])
+        .await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 4, "{output:#?}");
+        assert_eq!(parsed[1].data["body_truncation_reason"], "body_limit");
+        assert_eq!(parsed[3].data["body"], "ok");
+        assert_eq!(
+            parsed[2].data["http_exchange_id"],
+            parsed[3].data["http_exchange_id"]
+        );
+        assert!(
+            output
+                .iter()
+                .all(|event| event.source != "http_correlation")
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_loss_that_may_cover_framing_stops_matching() {
+        // More bytes were lost than the current chunk had left, so a
+        // chunk-size line may be among them.
+        let mut first = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        first.extend(b"10\r\n0123");
+        let output = run_parser(vec![
+            ssl_event(
+                1,
+                "WRITE/SEND",
+                b"GET /a HTTP/1.1\r\nHost: api.test\r\n\r\n".to_vec(),
+            ),
+            cut_record(ssl_event(2, "READ/RECV", first), 20),
+            ssl_event(
+                3,
+                "WRITE/SEND",
+                b"GET /next HTTP/1.1\r\nHost: api.test\r\n\r\n".to_vec(),
+            ),
+        ])
+        .await;
+        // The connection stops matching, so `/next` is not parsed.
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 2, "{output:#?}");
+        assert_eq!(parsed[1].data["body_truncated"], true);
+    }
+
+    #[test]
+    fn chunked_skip_loses_only_inside_chunk_data() {
+        let mut state = ChunkedSkip::default();
+        assert!(matches!(state.feed(b"a\r\n01"), ChunkedSkipStep::More));
+        assert!(state.lose(0));
+        assert!(!state.lose(9));
+        assert!(state.lose(8));
+        assert!(matches!(
+            state.feed(b"\r\n0\r\n\r\n"),
+            ChunkedSkipStep::Done(7)
+        ));
+        // At a chunk-size line nothing can be lost safely.
+        let mut state = ChunkedSkip::default();
+        assert!(matches!(state.feed(b"2\r\nab\r\n"), ChunkedSkipStep::More));
+        assert!(!state.lose(1));
     }
 
     #[test]
