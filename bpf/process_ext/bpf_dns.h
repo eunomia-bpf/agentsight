@@ -101,6 +101,16 @@ static __always_inline bool dns_destination(struct sock *sk, struct msghdr *msg,
 	return key->server_port == 53;
 }
 
+/* One byte of the captured packet. The barrier keeps the compiler from
+ * dropping the mask when it can prove the index is already in range; the
+ * verifier does not track that proof through the 32-bit index copies, and
+ * rejects the read as outside the map value without the mask. */
+static __always_inline u8 dns_pkt_byte(const u8 *pkt, u32 off)
+{
+	barrier_var(off);
+	return pkt[off & (DNS_PKT_CAP - 1)];
+}
+
 static __always_inline void dns_parse_question(struct dns_scratch *s, u32 captured,
 					       bool more_than_captured)
 {
@@ -121,7 +131,7 @@ static __always_inline void dns_parse_question(struct dns_scratch *s, u32 captur
 	for (int i = 0; i < DNS_MAX_LABELS; i++) {
 		if (pos >= avail || pos >= DNS_QNAME_CAP)
 			break;
-		u8 l = pkt[(DNS_HDR_LEN + pos) & (DNS_PKT_CAP - 1)];
+		u8 l = dns_pkt_byte(pkt, DNS_HDR_LEN + pos);
 		if (l == 0) {
 			pos++;
 			ended = true;
@@ -138,8 +148,8 @@ static __always_inline void dns_parse_question(struct dns_scratch *s, u32 captur
 		if (pos + 4 > avail) {
 			key->flags |= DNS_QUERY_MALFORMED;
 		} else {
-			key->qtype = ((u16)pkt[(DNS_HDR_LEN + pos) & (DNS_PKT_CAP - 1)] << 8) |
-				     pkt[(DNS_HDR_LEN + pos + 1) & (DNS_PKT_CAP - 1)];
+			key->qtype = ((u16)dns_pkt_byte(pkt, DNS_HDR_LEN + pos) << 8) |
+				     dns_pkt_byte(pkt, DNS_HDR_LEN + pos + 1);
 		}
 	} else if (!(key->flags & DNS_QUERY_MALFORMED)) {
 		/* Ran past the name bound, or past what was read of a longer
