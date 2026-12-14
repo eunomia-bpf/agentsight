@@ -449,9 +449,15 @@ def test_trace_dns_queries():
         udp.sendto(dns_query(long_name), ("127.0.0.1", 53))
         udp.close()
 
+        # Nothing listens on 127.0.0.2:53, so the ICMP port-unreachable for a
+        # send on a connected socket makes its next send fail with
+        # ECONNREFUSED. Use one connected socket per send.
         connected = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         connected.connect(("127.0.0.2", 53))
         connected.send(dns_query(f"connected.{tag}.example", qtype=16))
+        connected.close()
+        connected = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        connected.connect(("127.0.0.2", 53))
         connected.sendmsg([dns_query(f"sendmsg.{tag}.example", qtype=65)])
         connected.close()
 
