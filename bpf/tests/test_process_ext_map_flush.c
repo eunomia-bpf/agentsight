@@ -675,6 +675,124 @@ static void test_flush_agg_map_drains_more_than_one_batch(void)
 	bpf_map_delete_elem_hook  = NULL;
 }
 
+/* ======================================================================== */
+/* Tests for DNS question rendering                                          */
+/* ======================================================================== */
+
+static void test_dns_render_qname(void)
+{
+	char out[1100];
+
+	printf("\n" BLUE "Testing dns_render_qname():" RESET "\n");
+
+	const uint8_t full[] = "\x0e" "7b22656d61696c" "\x01" "x" "\x07" "example" "\x00";
+	dns_render_qname(full, sizeof(full) - 1, out, sizeof(out));
+	test_assert(strcmp(out, "7b22656d61696c.x.example.") == 0, "complete name ends with the root dot");
+
+	const uint8_t root[] = { 0 };
+	dns_render_qname(root, 1, out, sizeof(out));
+	test_assert(strcmp(out, ".") == 0, "root name renders as \".\"");
+
+	const uint8_t cut[] = "\x03" "abc" "\x07" "exa";
+	dns_render_qname(cut, sizeof(cut) - 1, out, sizeof(out));
+	test_assert(strcmp(out, "abc.exa") == 0, "cut-off label has no trailing dot");
+
+	const uint8_t odd[] = "\x05" "a.b\\\x01" "\x00";
+	dns_render_qname(odd, sizeof(odd) - 1, out, sizeof(out));
+	test_assert(strcmp(out, "a\\.b\\\\\\001.") == 0, "dot, backslash and control bytes are escaped");
+
+	const uint8_t pointer[] = "\x03" "abc" "\xc0\x0c";
+	dns_render_qname(pointer, sizeof(pointer) - 1, out, sizeof(out));
+	test_assert(strcmp(out, "abc.") == 0, "rendering stops at a compression pointer");
+
+	char small[6];
+	dns_render_qname(full, sizeof(full) - 1, small, sizeof(small));
+	test_assert(strlen(small) == 5, "output buffer bound is respected");
+}
+
+static void test_dns_qtype_name(void)
+{
+	char buf[16];
+
+	printf("\n" BLUE "Testing dns_qtype_name():" RESET "\n");
+	test_assert(strcmp(dns_qtype_name(1, buf, sizeof(buf)), "A") == 0, "1 -> A");
+	test_assert(strcmp(dns_qtype_name(28, buf, sizeof(buf)), "AAAA") == 0, "28 -> AAAA");
+	test_assert(strcmp(dns_qtype_name(65, buf, sizeof(buf)), "HTTPS") == 0, "65 -> HTTPS");
+	test_assert(strcmp(dns_qtype_name(4242, buf, sizeof(buf)), "TYPE4242") == 0,
+		    "unknown type uses the RFC 3597 form");
+}
+
+static int capture_dns_summary(const struct dns_key *key, const struct agg_value *val,
+			       char *buf, size_t buf_size)
+{
+	int pipefd[2];
+	if (pipe(pipefd) != 0)
+		return -1;
+	fflush(stdout);
+	int saved = dup(STDOUT_FILENO);
+	dup2(pipefd[1], STDOUT_FILENO);
+	close(pipefd[1]);
+	print_dns_summary_json(key, val);
+	fflush(stdout);
+	dup2(saved, STDOUT_FILENO);
+	close(saved);
+	ssize_t n = read(pipefd[0], buf, buf_size - 1);
+	close(pipefd[0]);
+	if (n < 0)
+		return -1;
+	buf[n] = '\0';
+	return (int)n;
+}
+
+static void test_print_dns_summary_json(void)
+{
+	struct dns_key key = {0};
+	struct agg_value val = {0};
+	char buf[4096];
+	const uint8_t name[] = "\x01" "q" "\x07" "example" "\x00";
+
+	printf("\n" BLUE "Testing print_dns_summary_json():" RESET "\n");
+
+	key.pid = 1234;
+	key.family = 2;
+	key.server_port = 53;
+	key.server[0] = 10; key.server[3] = 2;
+	key.qtype = 1;
+	memcpy(key.qname, name, sizeof(name) - 1);
+	key.qname_len = sizeof(name) - 1;
+	val.count = 3;
+	val.first_ts = 100;
+	val.last_ts = 200;
+	strcpy(val.comm, "node");
+
+	capture_dns_summary(&key, &val, buf, sizeof(buf));
+	test_assert(strstr(buf, "\"type\":\"DNS_QUERY\"") != NULL, "type is DNS_QUERY");
+	test_assert(strstr(buf, "\"server\":\"10.0.0.2:53\"") != NULL, "IPv4 server endpoint");
+	test_assert(strstr(buf, "\"qname\":\"q.example.\"") != NULL, "qname rendered");
+	test_assert(strstr(buf, "\"detail\":\"q.example.\"") != NULL, "detail carries the qname");
+	test_assert(strstr(buf, "\"qtype\":\"A\"") != NULL, "qtype rendered");
+	test_assert(strstr(buf, "\"count\":3") != NULL, "aggregate count");
+	test_assert(strstr(buf, "\"protocol\":\"udp\"") != NULL, "protocol udp");
+	test_assert(strstr(buf, "\"truncated\":false,\"malformed\":false}") != NULL, "flags false");
+
+	memset(key.server, 0, sizeof(key.server));
+	key.family = 10;
+	key.server[15] = 1;
+	key.flags = DNS_QUERY_TRUNCATED;
+	capture_dns_summary(&key, &val, buf, sizeof(buf));
+	test_assert(strstr(buf, "\"server\":\"[::1]:53\"") != NULL, "IPv6 server endpoint");
+	test_assert(strstr(buf, "\"qtype\"") == NULL, "no qtype for a truncated name");
+	test_assert(strstr(buf, "\"truncated\":true") != NULL, "truncated flag");
+
+	key.flags = DNS_QUERY_MALFORMED;
+	key.qtype = 0;
+	key.qname_len = 0;
+	capture_dns_summary(&key, &val, buf, sizeof(buf));
+	test_assert(strstr(buf, "\"qtype\"") == NULL && strstr(buf, "\"malformed\":true") != NULL,
+		    "malformed without a question has no qtype");
+	test_assert(buf[0] != '\0' && buf[strlen(buf) - 1] == '\n', "newline terminated");
+}
+
 int main(void)
 {
 	printf(BLUE "===== map_flush.h Test Suite =====" RESET "\n");
@@ -702,6 +820,11 @@ int main(void)
 	test_print_summary_json_optional_extra();
 	test_print_summary_json_escaped_fields();
 	test_print_summary_json_newline_terminated();
+
+	/* DNS questions */
+	test_dns_render_qname();
+	test_dns_qtype_name();
+	test_print_dns_summary_json();
 
 	/* flush_agg_map */
 	test_flush_agg_map_reports_every_entry();

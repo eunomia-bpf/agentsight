@@ -82,6 +82,8 @@ pub(crate) struct TraceConfig {
     pub(crate) ssl_raw_data: bool,
     pub(crate) process: bool,
     pub(crate) trace_net: bool,
+    /// Report DNS questions sent over UDP to port 53 (opt-in: names can carry user data).
+    pub(crate) trace_dns: bool,
     pub(crate) process_seed_pids: Vec<PidSeed>,
     pub(crate) stdio: bool,
     pub(crate) stdio_uid: Option<u32>,
@@ -338,6 +340,9 @@ fn build_process_args(cfg: &TraceConfig) -> Vec<String> {
     let mut args = Vec::new();
     if cfg.trace_net {
         args.push("--trace-net".to_string());
+    }
+    if cfg.trace_dns {
+        args.push("--trace-dns".to_string());
     }
     if let Some(pid) = cfg.pid {
         args.extend(["-p".to_string(), pid.to_string()]);
@@ -733,6 +738,14 @@ mod tests {
 
         assert!(!saved.is_live_host());
         assert!(live.is_live_host());
+    }
+
+    #[test]
+    fn process_args_enable_dns_questions_only_when_asked() {
+        let mut cfg = TraceConfig::for_record();
+        assert!(!build_process_args(&cfg).contains(&"--trace-dns".to_string()));
+        cfg.trace_dns = true;
+        assert!(build_process_args(&cfg).contains(&"--trace-dns".to_string()));
     }
 
     #[test]

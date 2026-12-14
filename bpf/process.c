@@ -76,6 +76,7 @@ static struct env {
 	pid_t session_id;
 	bool trace_fs;
 	bool trace_net;
+	bool trace_dns;
 	bool trace_signals;
 	bool trace_mem;
 	bool trace_cow;
@@ -99,6 +100,7 @@ static struct env {
 /* Global PID tracker for userspace filtering */
 static struct pid_tracker pid_tracker;
 static int g_agg_map_fd = -1;
+static int g_dns_map_fd = -1;
 static int g_tracked_pids_fd = -1;
 static int g_tracked_cgroups_fd = -1;
 static int g_overflow_fd = -1;
@@ -117,7 +119,7 @@ const char argp_program_doc[] =
 	"Shows associated information (filename, process duration, PID and PPID, etc).\n"
 	"\n"
 	"USAGE: ./process [-d <min-duration-ms>] [-c <command1,command2,...>] [-p <pid>] [--session <sid>] [-m <mode>] [-v]\n"
-	"       [--trace-fs] [--trace-net] [--trace-signals] [--trace-mem] [--trace-cow] [--trace-all]\n"
+	"       [--trace-fs] [--trace-net] [--trace-dns] [--trace-signals] [--trace-mem] [--trace-cow] [--trace-all]\n"
 	"       [--cgroup-filter <path>] [--cgroup-filter-children] [--seed-pid <pid:ppid>]\n"
 	"\n"
 	"FILTER MODES:\n"
@@ -138,6 +140,7 @@ const char argp_program_doc[] =
 enum {
 	OPT_TRACE_FS = 256,
 	OPT_TRACE_NET,
+	OPT_TRACE_DNS,
 	OPT_TRACE_SIGNALS,
 	OPT_TRACE_MEM,
 	OPT_TRACE_COW,
@@ -159,6 +162,7 @@ static const struct argp_option opts[] = {
 	{ "all", 'a', NULL, 0, "Deprecated: use -m 0 instead" },
 	{ "trace-fs", OPT_TRACE_FS, NULL, 0, "Trace filesystem mutations (delete, rename, mkdir, write, truncate, chdir)" },
 	{ "trace-net", OPT_TRACE_NET, NULL, 0, "Trace network operations (bind, listen, connect)" },
+	{ "trace-dns", OPT_TRACE_DNS, NULL, 0, "Trace DNS questions sent over UDP to port 53 (opt-in; not part of --trace-all)" },
 	{ "trace-signals", OPT_TRACE_SIGNALS, NULL, 0, "Trace process coordination (setpgid, setsid, kill, fork)" },
 	{ "trace-mem", OPT_TRACE_MEM, NULL, 0, "Trace shared memory mappings (mmap MAP_SHARED)" },
 	{ "trace-cow", OPT_TRACE_COW, NULL, 0, "Trace CoW page faults (kprobe/do_wp_page, high overhead)" },
@@ -280,6 +284,9 @@ static error_t parse_arg(int key, char *arg, struct argp_state *state)
 		break;
 	case OPT_TRACE_NET:
 		env.trace_net = true;
+		break;
+	case OPT_TRACE_DNS:
+		env.trace_dns = true;
 		break;
 	case OPT_TRACE_SIGNALS:
 		env.trace_signals = true;
@@ -479,6 +486,8 @@ static void configure_optional_programs(struct process_bpf *skel)
 	SET_AUTOLOAD(trace_datagram_bind6, env.trace_net && !bind6_sk && has_btf_func(btf, "inet6_bind"));
 	SET_AUTOLOAD(trace_accept_peer, env.trace_net && has_btf_func(btf, "inet_csk_accept"));
 	btf__free(btf);
+	SET_AUTOLOAD(trace_dns_udp_sendmsg, env.trace_dns);
+	SET_AUTOLOAD(trace_dns_udpv6_sendmsg, env.trace_dns);
 
 	SET_AUTOLOAD(trace_setpgid, env.trace_signals);
 	SET_AUTOLOAD(trace_setsid, env.trace_signals);
@@ -502,6 +511,7 @@ static void configure_process_skel(struct process_bpf *skel, bool resolved_opens
 	skel->rodata->min_duration_ns = env.min_duration_ms * 1000000ULL;
 	skel->rodata->trace_fs_mutations = env.trace_fs;
 	skel->rodata->trace_network = env.trace_net;
+	skel->rodata->trace_dns = env.trace_dns;
 	skel->rodata->trace_signals = env.trace_signals;
 	skel->rodata->trace_memory = env.trace_mem;
 	skel->rodata->trace_cow = env.trace_cow;
@@ -983,6 +993,8 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 			flush_pid_file_opens(e->pid, e->timestamp_ns);
 			if (g_agg_map_fd >= 0)
 				flush_pid_from_agg_map(g_agg_map_fd, e->pid);
+			if (g_dns_map_fd >= 0)
+				flush_pid_from_dns_map(g_dns_map_fd, e->pid);
 		} else {
 			bool should_track = should_track_event_process(tracker, e->comm, e->pid, e->ppid);
 
@@ -1063,9 +1075,10 @@ static void print_probe_liveness(const char *kind)
 	       (unsigned long long)wall.tv_sec * 1000000000ULL + wall.tv_nsec,
 	       env.heartbeat_seconds);
 	if (kind[0] == 's')
-		printf(",\"trace_fs\":%s,\"trace_net\":%s,\"trace_signals\":%s,"
+		printf(",\"trace_fs\":%s,\"trace_net\":%s,\"trace_dns\":%s,\"trace_signals\":%s,"
 		       "\"trace_mem\":%s,\"trace_cow\":%s",
 		       env.trace_fs ? "true" : "false", env.trace_net ? "true" : "false",
+		       env.trace_dns ? "true" : "false",
 		       env.trace_signals ? "true" : "false", env.trace_mem ? "true" : "false",
 		       env.trace_cow ? "true" : "false");
 	printf("}\n");
@@ -1166,6 +1179,7 @@ int main(int argc, char **argv)
 	}
 
 	g_agg_map_fd = bpf_map__fd(skel->maps.event_agg_map);
+	g_dns_map_fd = env.trace_dns ? bpf_map__fd(skel->maps.dns_agg_map) : -1;
 	g_tracked_pids_fd = bpf_map__fd(skel->maps.tracked_pids);
 	g_tracked_cgroups_fd = bpf_map__fd(skel->maps.tracked_cgroups);
 	g_overflow_fd = bpf_map__fd(skel->maps.agg_overflow_count);
@@ -1285,6 +1299,8 @@ int main(int argc, char **argv)
 		if (now - last_flush_time >= FLUSH_INTERVAL_S) {
 			if (g_agg_map_fd >= 0)
 				flush_agg_map(g_agg_map_fd);
+			if (g_dns_map_fd >= 0)
+				flush_dns_map(g_dns_map_fd);
 			if (g_overflow_fd >= 0)
 				check_overflow(g_overflow_fd);
 			last_flush_time = now;
@@ -1294,6 +1310,8 @@ int main(int argc, char **argv)
 
 	if (g_agg_map_fd >= 0)
 		flush_agg_map(g_agg_map_fd);
+	if (g_dns_map_fd >= 0)
+		flush_dns_map(g_dns_map_fd);
 	report_file_open_drops();
 	print_clock_sync_anchor("end");
 
