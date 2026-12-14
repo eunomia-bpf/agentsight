@@ -37,6 +37,17 @@ impl ProcessRunner {
         self
     }
 
+    /// Run the probe through `prefix` (see `BinaryExecutor::with_command_prefix`).
+    pub fn with_command_prefix(mut self, prefix: Vec<String>) -> Self {
+        self.executor = self.executor.with_command_prefix(prefix);
+        self
+    }
+
+    /// Program and arguments the runner starts.
+    pub fn command_argv(&self) -> Vec<String> {
+        self.executor.command_argv()
+    }
+
     pub fn with_seed_pids(mut self, seeds: &[PidSeed]) -> Self {
         for seed in seeds {
             self.args.push("--seed-pid".to_string());

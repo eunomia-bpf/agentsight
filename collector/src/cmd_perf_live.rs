@@ -211,6 +211,13 @@ impl LiveCapture {
 
 #[cfg(not(target_os = "windows"))]
 pub(crate) async fn start_live_capture(options: &TopOptions) -> LiveCapture {
+    #[cfg(target_os = "macos")]
+    if let Some(config) = crate::runners::LimaConfig::from_env() {
+        return match config {
+            Ok(config) => start_lima_live_capture(options, &config).await,
+            Err(note) => idle_live_capture(format!("Lima capture did not start: {note}")),
+        };
+    }
     let start_note = match prepare_live_ebpf_privileges() {
         Ok(note) => note,
         Err(note) => return idle_live_capture(note),
@@ -265,6 +272,57 @@ pub(crate) async fn start_live_capture(options: &TopOptions) -> LiveCapture {
         state,
         handle,
         start_note,
+        stop_signal: None,
+    }
+}
+
+/// Probe arguments for a capture inside a Lima VM. Host PIDs mean nothing in
+/// the guest, so `--pid` is not forwarded; `--comm` matches guest processes.
+#[cfg(any(test, target_os = "macos"))]
+fn lima_probe_args(options: &TopOptions) -> Vec<String> {
+    let mut args = match &options.comm {
+        Some(comm) => vec!["-c".to_string(), comm.clone()],
+        None => vec!["-m".to_string(), "1".to_string()],
+    };
+    args.push("--trace-fs".to_string());
+    args.push("--trace-net".to_string());
+    args
+}
+
+#[cfg(target_os = "macos")]
+async fn start_lima_live_capture(
+    options: &TopOptions,
+    config: &crate::runners::LimaConfig,
+) -> LiveCapture {
+    let mut runner = crate::runners::LimaRunner::new(config)
+        .with_args(lima_probe_args(options))
+        .add_analyzer(Box::new(TimestampNormalizer::new()));
+    let stream = match runner.run().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            return idle_live_capture(format!(
+                "Lima capture in VM {} did not start: {err}",
+                config.vm
+            ));
+        }
+    };
+    let state = Arc::new(Mutex::new(LiveCaptureState::default()));
+    let state_for_task = Arc::clone(&state);
+    let handle = tokio::spawn(async move {
+        consume_live_capture_stream(stream, state_for_task).await;
+    });
+    let pid_note = if options.pid.is_some() {
+        "; --pid names a host process and is not forwarded"
+    } else {
+        ""
+    };
+    LiveCapture {
+        state,
+        handle,
+        start_note: Some(format!(
+            "eBPF process capture runs inside Lima VM {}; it sees processes in the VM only{pid_note}",
+            config.vm
+        )),
         stop_signal: None,
     }
 }
@@ -641,6 +699,24 @@ pub(crate) fn run_live_top_query(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lima_probe_args_forward_comm_but_not_host_pids() {
+        let options = |pid: Option<u32>, comm: Option<&str>| TopOptions {
+            pid,
+            comm: comm.map(str::to_string),
+            sort: String::new(),
+            view: String::new(),
+        };
+        assert_eq!(
+            lima_probe_args(&options(Some(42), Some("claude"))),
+            ["-c", "claude", "--trace-fs", "--trace-net"]
+        );
+        assert_eq!(
+            lima_probe_args(&options(Some(42), None)),
+            ["-m", "1", "--trace-fs", "--trace-net"]
+        );
+    }
 
     #[test]
     fn live_ebpf_privileges_enable_for_root() {
