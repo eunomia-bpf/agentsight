@@ -43,12 +43,18 @@ fn transfer_chunk(payload: &[u8]) -> Vec<u8> {
 }
 
 async fn pipeline(input: Vec<Event>) -> Vec<Event> {
+    pipeline_with_correlation_v2(input, true).await
+}
+
+async fn pipeline_with_correlation_v2(input: Vec<Event>, enabled: bool) -> Vec<Event> {
     let parsed = HTTPParser::new()
+        .with_correlation_v2(enabled)
         .process(Box::pin(stream::iter(input)))
         .await
         .unwrap();
     let decompressed = HTTPDecompressor::new().process(parsed).await.unwrap();
     SSEProcessor::new()
+        .with_correlation_v2(enabled)
         .defer_transport_to_http()
         .process(decompressed)
         .await
@@ -113,6 +119,91 @@ async fn http1_interleaved_sse_retains_utf8_usage_and_capture_provenance() {
         |call| call.status == "complete" && call.correlation_status.as_deref() == Some("exact")
     ));
     assert_eq!(calls.iter().map(|call| call.total_tokens).sum::<i64>(), 5);
+}
+
+#[tokio::test]
+async fn rollback_switch_matches_identity_captures_as_legacy_evidence() {
+    let body = delta("r", "rolled back");
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend(body);
+    let input = || vec![request(1, "0xa"), ssl(2, "0xa", "READ", &response)];
+    let without_identity = || {
+        input()
+            .into_iter()
+            .map(|mut event| {
+                event
+                    .data
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("transport_handle");
+                event
+            })
+            .collect::<Vec<_>>()
+    };
+    let summary = |output: &[Event]| {
+        output
+            .iter()
+            .map(|event| {
+                (
+                    event.source.clone(),
+                    event.data["correlation_method"].clone(),
+                    event.data["correlation_version"].clone(),
+                    event.data["text_content"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let exact = pipeline_with_correlation_v2(input(), true).await;
+    assert!(
+        exact
+            .iter()
+            .any(|event| event.data["correlation_method"] == "h1_connection_fifo")
+    );
+
+    // With the switch off, a capture that carries transport identity takes
+    // exactly the path of a capture without it (rustls, pre-#210 traces).
+    let rolled_back = pipeline_with_correlation_v2(input(), false).await;
+    let legacy = pipeline_with_correlation_v2(without_identity(), true).await;
+    assert_eq!(summary(&rolled_back), summary(&legacy));
+    assert!(
+        rolled_back
+            .iter()
+            .all(|event| event.data["correlation_version"] != 2)
+    );
+    assert!(
+        rolled_back
+            .iter()
+            .any(|event| event.data["text_content"] == "rolled back")
+    );
+
+    let rows = |output: Vec<Event>| {
+        let mut view = MaterializedView::new();
+        for event in output {
+            view.ingest_event(&event).unwrap();
+        }
+        view.llm_call_rows(10)
+            .into_iter()
+            .map(|call| {
+                (
+                    call.status,
+                    call.correlation_status,
+                    call.correlation_method,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let rolled_back_rows = rows(rolled_back);
+    assert_eq!(rolled_back_rows, rows(legacy));
+    assert!(
+        rolled_back_rows
+            .iter()
+            .all(|(_, status, _)| status.as_deref() != Some("exact"))
+    );
 }
 
 #[tokio::test]
