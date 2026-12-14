@@ -181,7 +181,9 @@ impl ChunkDecoders {
         };
         let payload = http_body_bytes(&event.data).unwrap_or_default();
         let end = event.data["end_stream"] == true;
-        let decoded = if payload.is_empty() && !end {
+        // No body bytes and no decoder yet (an empty response, or the empty
+        // chunk that binds the exchange): there is nothing to decode.
+        let decoded = if payload.is_empty() && (!end || !self.decoders.contains_key(&id)) {
             Ok(Vec::new())
         } else {
             if !self.decoders.contains_key(&id) {
@@ -545,6 +547,22 @@ mod tests {
             assert_eq!(bodies[1], "data: {\"n\":2}\n\n", "{encoding}");
             assert_eq!(bodies[2], "", "{encoding}");
             assert!(decoders.decoders.is_empty(), "{encoding}");
+        }
+    }
+
+    #[test]
+    fn empty_compressed_sse_body_is_not_an_error() {
+        for encoding in ["gzip", "deflate", "br", "zstd"] {
+            let mut decoders = ChunkDecoders::default();
+            for end in [false, true] {
+                let event = decoders.process_event(sse_chunk("x-1", encoding, b"", end));
+                assert!(
+                    event.data.get("decompression_error").is_none(),
+                    "{encoding}"
+                );
+                assert_eq!(event.data["body"], "");
+            }
+            assert!(decoders.decoders.is_empty());
         }
     }
 
