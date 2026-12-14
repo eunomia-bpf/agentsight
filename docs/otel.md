@@ -189,6 +189,34 @@ captured traffic carries nothing that separates them. Cancellation is not
 distinguished from other exits, since the process probe reports the exit code
 but not a terminating signal.
 
+### Plans
+
+The plan updates of one agent session are also followed as one `plan` INTERNAL
+span, in the trace of the update that opened it, and under the session's
+`invoke_agent` span when that span is open in the same trace:
+
+- The span starts at the first update that has at least one step.
+- It ends at the update that marks every step completed, with status OK. A later
+  update starts the next plan.
+- An update with an empty plan (a cleared todo list) ends it with an unset
+  status, and so do the exit of the session's agent process and the end of the
+  recording while steps remain. The span then ends at the last update.
+- An update that replaces the plan's steps before they are all completed is the
+  same plan: the updates carry nothing that tells a revised plan from a new one.
+- The same tool call seen as a request and as an execution counts once.
+- Updates without a session id are grouped by trace. Such a plan has no agent
+  exit to end it, so it ends only when completed or cleared, or when the
+  recording stops.
+
+| Attribute | Source |
+|-----------|--------|
+| `agentsight.plan.steps` and `.completed` / `.in_progress` / `.pending` | step counts of the last update |
+| `agentsight.plan.updates` | plan updates the span covers |
+| `agentsight.session.id` | agent session id, when known |
+
+The step text is never put on the `plan` span; it is exported only with the
+opt-in tool arguments.
+
 ## How it works
 
 ```
@@ -207,8 +235,9 @@ JSON still emit a span with the request attributes and HTTP status.
 
 - OTLP/**HTTP** only (the standard collector receiver). For a remote collector
   behind TLS, run a local collector and let it forward upstream.
-- Workflow and plan spans (`invoke_workflow`, `plan`) are not emitted: the
-  capture has no workflow or plan lifecycle to map them from yet.
+- Workflow spans (`invoke_workflow`) are not emitted: the capture has no
+  workflow lifecycle to map them from yet. `plan` is an AgentSight span name;
+  the GenAI conventions define no plan operation.
   AgentSight-specific provenance stays in AgentSight rows.
 - The GenAI conventions are still experimental; attribute names track the
   current spec.

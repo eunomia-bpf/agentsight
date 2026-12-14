@@ -33,6 +33,11 @@
 //! `gen_ai.usage.*`: usage stays on the chat spans, so a rollup that sums chat
 //! spans counts each call once.
 //!
+//! Plan updates (Codex `update_plan`, Claude Code `TodoWrite`) of one session
+//! are followed as one `plan` INTERNAL span, from the first update until one
+//! marks every step completed (OK), or until the plan is cleared, its agent
+//! exits or the exporter is dropped (status unset).
+//!
 use crate::analyzers::{AnalyzerError, RedactionMode, redact_json_value};
 use crate::model::{LlmCallRow, ProcessNodeRow, ToolCallRow, ViewResult, ViewSink};
 use crate::view::llm::provider_from_host;
@@ -58,6 +63,34 @@ const MAX_OPEN_AGENTS: usize = 1024;
 
 /// Processes remembered to find the agent a new agent process runs under.
 const MAX_PROCESSES: usize = 65_536;
+
+/// Plans whose `plan` span is still open, bounded like the open agents.
+const MAX_OPEN_PLANS: usize = 1024;
+
+/// Step counts of one plan update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PlanCounts {
+    steps: i64,
+    completed: i64,
+    in_progress: i64,
+    pending: i64,
+}
+
+/// A plan, from its first update until an update marks every step completed.
+#[derive(Clone, Debug)]
+struct PlanSpan {
+    session_id: Option<String>,
+    trace_id: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    start_ms: u64,
+    end_ms: u64,
+    updates: i64,
+    counts: PlanCounts,
+    /// Tool call id of the last update, so the same call seen as a request
+    /// and as an execution counts once.
+    last_tool_call_id: Option<String>,
+}
 
 /// An agent invocation: one agent session in one process, open until that
 /// process exits.
@@ -124,6 +157,13 @@ pub struct OtelExporter {
     /// Parent pid and process name of each process seen in the recording.
     processes: HashMap<u32, (Option<u32>, Option<String>)>,
     process_order: VecDeque<u32>,
+    /// Open plans keyed by session (`session:{id}`) or, without one, by trace.
+    plans: HashMap<String, PlanSpan>,
+    /// Keys in `plans`, oldest first, to bound the map.
+    plan_order: VecDeque<String>,
+    /// Plan key and tool call id of recent updates that ended a plan, so the
+    /// other copy of that update does not open a new one.
+    ended_plan_updates: VecDeque<(String, String)>,
     /// Payloads exported by tests, instead of posting them.
     #[cfg(test)]
     sent: std::cell::RefCell<Vec<Value>>,
@@ -161,6 +201,9 @@ impl OtelExporter {
             agent_order: VecDeque::new(),
             processes: HashMap::new(),
             process_order: VecDeque::new(),
+            plans: HashMap::new(),
+            plan_order: VecDeque::new(),
+            ended_plan_updates: VecDeque::new(),
             #[cfg(test)]
             sent: Default::default(),
             client: Arc::new(Client::builder(TokioExecutor::new()).build_http()),
@@ -332,6 +375,92 @@ impl OtelExporter {
                     vec![invoke_agent_span(&agent, Some(exit_code))],
                 ));
             }
+            // The agent will not update its plan again.
+            self.finish_plan(&format!("session:{session_id}"));
+        }
+    }
+
+    /// Follow a plan through a plan-update tool row placed in `trace_id`.
+    /// The first update opens the plan; an update that marks every step
+    /// completed, or that clears the plan, ends it.
+    fn observe_plan(&mut self, row: &ToolCallRow, trace_id: &str, session_id: Option<&str>) {
+        let Some(counts) = plan_counts(row) else {
+            return;
+        };
+        let session_id = session_id
+            .or(row.session_id.as_deref())
+            .filter(|id| !id.is_empty());
+        let key = match session_id {
+            Some(id) => format!("session:{id}"),
+            None => format!("trace:{trace_id}"),
+        };
+        let time_ms = row
+            .end_timestamp_ms
+            .or(row.start_timestamp_ms)
+            .unwrap_or(row.timestamp_ms);
+        let tool_call_id = row.tool_call_id.clone().filter(|id| !id.is_empty());
+        match self.plans.get_mut(&key) {
+            Some(plan) => {
+                if tool_call_id.is_some() && plan.last_tool_call_id == tool_call_id {
+                    return;
+                }
+                plan.start_ms = plan.start_ms.min(time_ms);
+                plan.end_ms = plan.end_ms.max(time_ms);
+                plan.updates += 1;
+                plan.counts = counts;
+                plan.last_tool_call_id = tool_call_id;
+            }
+            None => {
+                let ended = tool_call_id.as_ref().is_some_and(|id| {
+                    self.ended_plan_updates
+                        .iter()
+                        .any(|(ended_key, ended_id)| ended_key == &key && ended_id == id)
+                });
+                if counts.steps == 0 || ended {
+                    return;
+                }
+                let parent_span_id = session_id
+                    .and_then(|id| self.agents.get(id))
+                    .filter(|agent| agent.trace_id == trace_id)
+                    .map(|agent| agent.span_id.clone());
+                self.plans.insert(
+                    key.clone(),
+                    PlanSpan {
+                        session_id: session_id.map(str::to_string),
+                        trace_id: trace_id.to_string(),
+                        span_id: new_span_id(),
+                        parent_span_id,
+                        start_ms: time_ms,
+                        end_ms: time_ms,
+                        updates: 1,
+                        counts,
+                        last_tool_call_id: tool_call_id,
+                    },
+                );
+                self.plan_order.push_back(key.clone());
+                while self.plan_order.len() > MAX_OPEN_PLANS {
+                    if let Some(oldest) = self.plan_order.pop_front() {
+                        self.finish_plan(&oldest);
+                    }
+                }
+            }
+        }
+        if counts.steps == 0 || counts.completed == counts.steps {
+            if let Some(id) = row.tool_call_id.clone().filter(|id| !id.is_empty()) {
+                self.ended_plan_updates.push_back((key.clone(), id));
+                while self.ended_plan_updates.len() > MAX_OPEN_PLANS {
+                    self.ended_plan_updates.pop_front();
+                }
+            }
+            self.finish_plan(&key);
+        }
+    }
+
+    /// Export and forget the open plan under `key`.
+    fn finish_plan(&mut self, key: &str) {
+        if let Some(plan) = self.plans.remove(key) {
+            self.plan_order.retain(|open| open != key);
+            self.export(otlp_request(&self.service_name, vec![plan_span(&plan)]));
         }
     }
 
@@ -399,12 +528,28 @@ fn tool_attributes(
 /// `TodoWrite`). Only counts are exported, so a plan's progress is visible
 /// without `--otel-capture-content`; the step text stays in the arguments.
 fn plan_attributes(row: &ToolCallRow) -> Vec<Value> {
+    plan_counts(row)
+        .map(plan_count_attributes)
+        .unwrap_or_default()
+}
+
+fn plan_count_attributes(counts: PlanCounts) -> Vec<Value> {
+    vec![
+        attr_int("agentsight.plan.steps", counts.steps),
+        attr_int("agentsight.plan.steps.completed", counts.completed),
+        attr_int("agentsight.plan.steps.in_progress", counts.in_progress),
+        attr_int("agentsight.plan.steps.pending", counts.pending),
+    ]
+}
+
+/// The step counts of a plan-update tool row, or `None` for any other row.
+fn plan_counts(row: &ToolCallRow) -> Option<PlanCounts> {
     let name = row.tool_name.as_deref().unwrap_or_default();
     if !matches!(
         name.to_ascii_lowercase().as_str(),
         "update_plan" | "todowrite" | "todo_write"
     ) {
-        return Vec::new();
+        return None;
     }
     // Function-call arguments can arrive as the JSON text the model wrote.
     let parsed;
@@ -415,13 +560,10 @@ fn plan_attributes(row: &ToolCallRow) -> Vec<Value> {
         }
         value => value,
     };
-    let Some(steps) = input
+    let steps = input
         .get("plan")
         .or_else(|| input.get("todos"))
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
-    };
+        .and_then(Value::as_array)?;
     let count = |status: &str| {
         steps
             .iter()
@@ -433,12 +575,38 @@ fn plan_attributes(row: &ToolCallRow) -> Vec<Value> {
             })
             .count() as i64
     };
-    vec![
-        attr_int("agentsight.plan.steps", steps.len() as i64),
-        attr_int("agentsight.plan.steps.completed", count("completed")),
-        attr_int("agentsight.plan.steps.in_progress", count("in_progress")),
-        attr_int("agentsight.plan.steps.pending", count("pending")),
-    ]
+    Some(PlanCounts {
+        steps: steps.len() as i64,
+        completed: count("completed"),
+        in_progress: count("in_progress"),
+        pending: count("pending"),
+    })
+}
+
+/// A plan as a `plan` INTERNAL span. A plan whose last update completed every
+/// step is OK; one that was cleared, or still open when its agent exited or
+/// the recording stopped, has an unset status.
+fn plan_span(plan: &PlanSpan) -> Value {
+    let mut attributes = plan_count_attributes(plan.counts);
+    attributes.push(attr_int("agentsight.plan.updates", plan.updates));
+    if let Some(session_id) = &plan.session_id {
+        attributes.push(attr_str("agentsight.session.id", session_id));
+    }
+    let completed = plan.counts.steps > 0 && plan.counts.completed == plan.counts.steps;
+    let mut span = json!({
+        "traceId": plan.trace_id,
+        "spanId": plan.span_id,
+        "name": "plan",
+        "kind": 1, // SPAN_KIND_INTERNAL
+        "startTimeUnixNano": ((plan.start_ms as u128) * 1_000_000).to_string(),
+        "endTimeUnixNano": ((plan.end_ms as u128) * 1_000_000).to_string(),
+        "attributes": attributes,
+        "status": { "code": if completed { 1 } else { 0 } },
+    });
+    if let Some(parent) = &plan.parent_span_id {
+        span["parentSpanId"] = json!(parent);
+    }
+    span
 }
 
 /// A tool request seen in a model response, as an event on the chat span.
@@ -894,6 +1062,9 @@ impl ViewSink for OtelExporter {
             self.redaction_mode,
         );
         self.export(payload);
+        for row in &tools {
+            self.observe_plan(row, &trace_id, call.session_id.as_deref());
+        }
         Ok(())
     }
 
@@ -924,15 +1095,19 @@ impl ViewSink for OtelExporter {
         ) {
             self.export(otlp_request(&self.service_name, vec![span]));
         }
+        self.observe_plan(row, &trace_id, None);
         Ok(())
     }
 }
 
 impl Drop for OtelExporter {
-    /// Best effort: agents still running when the recording stops are exported
-    /// with their last observed activity as end time and an unset status.
+    /// Best effort: agents and plans still open when the recording stops are
+    /// exported with their last observed activity as end time and an unset
+    /// status.
     fn drop(&mut self) {
-        if self.agents.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+        if (self.agents.is_empty() && self.plans.is_empty())
+            || tokio::runtime::Handle::try_current().is_err()
+        {
             return;
         }
         let spans: Vec<Value> = self
@@ -940,6 +1115,12 @@ impl Drop for OtelExporter {
             .iter()
             .filter_map(|id| self.agents.get(id))
             .map(|agent| invoke_agent_span(agent, None))
+            .chain(
+                self.plan_order
+                    .iter()
+                    .filter_map(|key| self.plans.get(key))
+                    .map(plan_span),
+            )
             .collect();
         self.export(otlp_request(&self.service_name, spans));
     }
@@ -1837,5 +2018,177 @@ mod tests {
         );
         // Evicted without an exit: status unset.
         assert_eq!(agents[0]["status"]["code"], 0);
+    }
+
+    /// A TodoWrite request with the given step statuses, as the view emits it
+    /// for a call's response.
+    fn todo_update(call_id: &str, tool_call_id: &str, at: u64, statuses: &[&str]) -> ToolCallRow {
+        let mut row = tool_row(
+            &format!("tool-{call_id}-{tool_call_id}"),
+            Some(&format!("conv-{call_id}")),
+            None,
+        );
+        row.tool_name = Some("TodoWrite".to_string());
+        row.tool_call_id = Some(tool_call_id.to_string());
+        row.timestamp_ms = at;
+        row.start_timestamp_ms = Some(at);
+        let todos: Vec<Value> = statuses
+            .iter()
+            .map(|status| json!({ "content": "step", "status": status, "activeForm": "step" }))
+            .collect();
+        row.input = Value::String(json!({ "todos": todos }).to_string());
+        row
+    }
+
+    fn int_attr(span: &Value, key: &str) -> Option<String> {
+        attr(&span["attributes"], key).map(|v| v["intValue"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn a_plan_span_runs_from_first_update_to_completion() {
+        let mut exporter = OtelExporter::new(Some("http://127.0.0.1:1".to_string()), false);
+        exporter
+            .tool_call(&todo_update("a1", "u1", 12, &["pending", "pending"]))
+            .unwrap();
+        exporter
+            .llm_call(&agent_call("a1", Some("s"), 100, "claude", 10))
+            .unwrap();
+        exporter
+            .tool_call(&todo_update("a2", "u2", 32, &["completed", "in_progress"]))
+            .unwrap();
+        exporter
+            .llm_call(&agent_call("a2", Some("s"), 100, "claude", 30))
+            .unwrap();
+        // The same update executed, seen without a call link, counts once.
+        let mut executed = todo_update("a2", "u2", 33, &["completed", "in_progress"]);
+        executed.conversation_id = None;
+        executed.session_id = Some("s".to_string());
+        executed.end_timestamp_ms = Some(33);
+        exporter.tool_call(&executed).unwrap();
+        assert!(spans_named(&sent_spans(&exporter), "plan").is_empty());
+
+        exporter
+            .tool_call(&todo_update("a3", "u3", 52, &["completed", "completed"]))
+            .unwrap();
+        exporter
+            .llm_call(&agent_call("a3", Some("s"), 100, "claude", 50))
+            .unwrap();
+
+        // The executed copy of the final update does not open another plan.
+        let mut executed = todo_update("a3", "u3", 53, &["completed", "completed"]);
+        executed.conversation_id = None;
+        executed.session_id = Some("s".to_string());
+        executed.end_timestamp_ms = Some(53);
+        exporter.tool_call(&executed).unwrap();
+
+        let spans = sent_spans(&exporter);
+        let plans = spans_named(&spans, "plan");
+        assert_eq!(plans.len(), 1);
+        assert!(exporter.plans.is_empty());
+        let plan = plans[0];
+        assert_eq!(plan["name"], "plan");
+        assert_eq!(plan["kind"], 1);
+        assert_eq!(plan["startTimeUnixNano"], "12000000");
+        assert_eq!(plan["endTimeUnixNano"], "52000000");
+        assert_eq!(plan["status"]["code"], 1);
+        assert_eq!(
+            int_attr(plan, "agentsight.plan.steps").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            int_attr(plan, "agentsight.plan.steps.completed").as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            int_attr(plan, "agentsight.plan.updates").as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            attr(&plan["attributes"], "agentsight.session.id").unwrap()["stringValue"],
+            "s"
+        );
+        // In the session's trace, under its agent, which is still open.
+        let chat = spans_named(&spans, "chat")[0];
+        assert_eq!(plan["traceId"], chat["traceId"]);
+        assert_eq!(plan["parentSpanId"], chat["parentSpanId"]);
+        assert!(plan["parentSpanId"].is_string());
+
+        // A later update starts the next plan, which ends with its agent.
+        exporter
+            .tool_call(&todo_update("a4", "u4", 72, &["in_progress", "pending"]))
+            .unwrap();
+        exporter
+            .llm_call(&agent_call("a4", Some("s"), 100, "claude", 70))
+            .unwrap();
+        exporter
+            .process_node(&process(100, 1, None, Some(90), Some(0)))
+            .unwrap();
+        let spans = sent_spans(&exporter);
+        let plans = spans_named(&spans, "plan");
+        assert_eq!(plans.len(), 2);
+        let open = plans[1];
+        assert_ne!(open["spanId"], plans[0]["spanId"]);
+        assert_eq!(open["startTimeUnixNano"], "72000000");
+        assert_eq!(open["endTimeUnixNano"], "72000000");
+        assert_eq!(open["status"]["code"], 0);
+        assert_eq!(
+            int_attr(open, "agentsight.plan.steps.in_progress").as_deref(),
+            Some("1")
+        );
+        assert!(exporter.plans.is_empty());
+    }
+
+    #[test]
+    fn a_cleared_plan_ends_and_other_tools_open_none() {
+        let mut exporter = OtelExporter::new(Some("http://127.0.0.1:1".to_string()), false);
+        // Rows without a session or call link share the recording trace.
+        let mut first = todo_update("x", "u1", 5, &["pending"]);
+        first.conversation_id = None;
+        first.end_timestamp_ms = Some(5);
+        exporter.tool_call(&first).unwrap();
+        let mut bash = tool_row("b", None, Some(6));
+        bash.tool_call_id = Some("b1".to_string());
+        exporter.tool_call(&bash).unwrap();
+        assert_eq!(exporter.plans.len(), 1);
+
+        let mut cleared = todo_update("x", "u2", 9, &[]);
+        cleared.conversation_id = None;
+        cleared.end_timestamp_ms = Some(9);
+        exporter.tool_call(&cleared).unwrap();
+        let spans = sent_spans(&exporter);
+        let plans = spans_named(&spans, "plan");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0]["status"]["code"], 0);
+        assert_eq!(plans[0]["endTimeUnixNano"], "9000000");
+        assert!(plans[0].get("parentSpanId").is_none());
+        assert!(attr(&plans[0]["attributes"], "agentsight.session.id").is_none());
+
+        // An empty plan alone opens nothing.
+        let mut empty = todo_update("x", "u3", 12, &[]);
+        empty.conversation_id = None;
+        empty.end_timestamp_ms = Some(12);
+        exporter.tool_call(&empty).unwrap();
+        assert!(exporter.plans.is_empty());
+        assert_eq!(spans_named(&sent_spans(&exporter), "plan").len(), 1);
+    }
+
+    #[test]
+    fn open_plans_are_bounded() {
+        let mut exporter = OtelExporter::new(Some("http://127.0.0.1:1".to_string()), false);
+        for i in 0..=MAX_OPEN_PLANS {
+            let mut row = todo_update("x", "u", 1, &["pending"]);
+            row.conversation_id = None;
+            row.session_id = Some(format!("s{i}"));
+            exporter.tool_call(&row).unwrap();
+        }
+        assert_eq!(exporter.plans.len(), MAX_OPEN_PLANS);
+        assert_eq!(exporter.plan_order.len(), MAX_OPEN_PLANS);
+        let spans = sent_spans(&exporter);
+        let plans = spans_named(&spans, "plan");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            attr(&plans[0]["attributes"], "agentsight.session.id").unwrap()["stringValue"],
+            "s0"
+        );
     }
 }
