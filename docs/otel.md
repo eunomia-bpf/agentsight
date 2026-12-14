@@ -143,6 +143,16 @@ Tool rows from the same recording are exported too:
 The view's synthetic per-call conversation id is used only to find the call and
 is never exported as `gen_ai.conversation.id`.
 
+A plan update (Codex `update_plan`, Claude Code `TodoWrite`) is a tool call like
+any other. Its span or event also carries the plan's step counts, so a trace
+shows how the plan progressed without `--otel-capture-content`. The step text
+is exported only as part of the opt-in tool arguments.
+
+| Attribute | Source |
+|-----------|--------|
+| `agentsight.plan.steps` | number of steps in the updated plan |
+| `agentsight.plan.steps.completed` / `.in_progress` / `.pending` | steps with that status; a step without a status counts as pending |
+
 ### Agent invocations
 
 A call whose request carries an agent session id (for example Claude Code's

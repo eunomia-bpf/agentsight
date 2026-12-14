@@ -377,6 +377,7 @@ fn tool_attributes(
     if let Some(pid) = row.related_pid {
         attributes.push(attr_int("process.pid", pid as i64));
     }
+    attributes.extend(plan_attributes(row));
     if capture_content {
         if !row.input.is_null() {
             attributes.push(attr_str(
@@ -392,6 +393,52 @@ fn tool_attributes(
         }
     }
     attributes
+}
+
+/// Step counts of a plan update (Codex `update_plan`, Claude Code
+/// `TodoWrite`). Only counts are exported, so a plan's progress is visible
+/// without `--otel-capture-content`; the step text stays in the arguments.
+fn plan_attributes(row: &ToolCallRow) -> Vec<Value> {
+    let name = row.tool_name.as_deref().unwrap_or_default();
+    if !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "update_plan" | "todowrite" | "todo_write"
+    ) {
+        return Vec::new();
+    }
+    // Function-call arguments can arrive as the JSON text the model wrote.
+    let parsed;
+    let input = match &row.input {
+        Value::String(text) => {
+            parsed = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
+            &parsed
+        }
+        value => value,
+    };
+    let Some(steps) = input
+        .get("plan")
+        .or_else(|| input.get("todos"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let count = |status: &str| {
+        steps
+            .iter()
+            .filter(|step| {
+                step.get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending")
+                    == status
+            })
+            .count() as i64
+    };
+    vec![
+        attr_int("agentsight.plan.steps", steps.len() as i64),
+        attr_int("agentsight.plan.steps.completed", count("completed")),
+        attr_int("agentsight.plan.steps.in_progress", count("in_progress")),
+        attr_int("agentsight.plan.steps.pending", count("pending")),
+    ]
 }
 
 /// A tool request seen in a model response, as an event on the chat span.
@@ -1479,6 +1526,64 @@ mod tests {
                 .as_str()
                 .unwrap();
         assert!(raw.contains(&openai));
+    }
+
+    #[test]
+    fn plan_updates_export_step_counts_without_content() {
+        let int = |attrs: &Value, key: &str| {
+            attr(attrs, key).map(|v| v["intValue"].as_str().unwrap().to_string())
+        };
+
+        let mut codex = tool_row("t", None, Some(2_000));
+        codex.tool_name = Some("update_plan".to_string());
+        codex.input = json!({ "plan": [
+            { "step": "secret step text", "status": "completed" },
+            { "step": "b", "status": "in_progress" },
+            { "step": "c", "status": "pending" },
+            { "step": "d" },
+        ]});
+        let span = execute_tool_span(&codex, "t", None, false, RedactionMode::Preview).unwrap();
+        let attrs = &span["attributes"];
+        assert_eq!(int(attrs, "agentsight.plan.steps").as_deref(), Some("4"));
+        assert_eq!(
+            int(attrs, "agentsight.plan.steps.completed").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            int(attrs, "agentsight.plan.steps.in_progress").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            int(attrs, "agentsight.plan.steps.pending").as_deref(),
+            Some("2")
+        );
+        assert!(!attrs.to_string().contains("secret step text"));
+
+        // A model's tool request carries its arguments as JSON text.
+        let mut claude = tool_row("t", None, None);
+        claude.tool_name = Some("TodoWrite".to_string());
+        claude.input = Value::String(
+            r#"{"todos":[{"content":"x","status":"completed","activeForm":"x"}]}"#.to_string(),
+        );
+        let event = tool_request_event(&claude, false, RedactionMode::Preview);
+        assert_eq!(
+            int(&event["attributes"], "agentsight.plan.steps").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            int(&event["attributes"], "agentsight.plan.steps.completed").as_deref(),
+            Some("1")
+        );
+
+        let bash = execute_tool_span(
+            &tool_row("t", None, Some(2_000)),
+            "t",
+            None,
+            false,
+            RedactionMode::Preview,
+        )
+        .unwrap();
+        assert!(attr(&bash["attributes"], "agentsight.plan.steps").is_none());
     }
 
     #[test]
