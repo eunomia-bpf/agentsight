@@ -153,6 +153,39 @@ static bool codex_add_rustls_offset(struct codex_rustls_offsets *out,
 	return true;
 }
 
+/* The finders below return false both when the binary has no matching
+ * signature and when it cannot be opened or mapped. Callers use this to tell
+ * the two apart: 0 when binary_path opens and maps read-only, -errno
+ * otherwise (-ENOEXEC for an empty file). */
+static int codex_check_mappable(const char *binary_path)
+{
+	struct stat st;
+	void *data;
+	int fd, err;
+
+	fd = open(binary_path, O_RDONLY);
+	if (fd < 0)
+		return -errno;
+	if (fstat(fd, &st) < 0) {
+		err = -errno;
+		close(fd);
+		return err;
+	}
+	if (st.st_size <= 0) {
+		close(fd);
+		return -ENOEXEC;
+	}
+	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (data == MAP_FAILED) {
+		err = -errno;
+		close(fd);
+		return err;
+	}
+	munmap(data, (size_t)st.st_size);
+	close(fd);
+	return 0;
+}
+
 static bool codex_find_rustls_offsets(const char *binary_path,
 				      struct codex_rustls_offsets *out)
 {
