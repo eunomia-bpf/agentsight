@@ -37,6 +37,7 @@ sudo ./process [OPTIONS]
 | `--mode=MODE` | `-m MODE` | Filter mode (0=all, 1=proc, 2=filter) | 2 |
 | `--all` | `-a` | Deprecated: use `-m 0` instead | - |
 | `--trace-net` | - | Capture bind/connect attempts and successful TCP listeners/accepted peers | disabled |
+| `--trace-dns` | - | Report DNS questions sent over UDP to port 53 (not part of `--trace-all`) | disabled |
 
 **Filter Modes:**
 - `0 (all)`: Trace all processes and all file open operations
@@ -365,6 +366,29 @@ All events follow a common base schema with event-specific fields:
 - `data`: SSL traffic data (string, bounded by `MAX_BUF_SIZE`)
 - `data_len`: Length of data captured (uint32)
 - `truncated`: Whether data was truncated due to size limits (boolean)
+
+**DNS question SUMMARY fields (`--trace-dns`):**
+- `type`: `DNS_QUERY`, one record per process, server, question name, type and
+  flags in a flush interval, with `count` for repeats
+- `qname` (also in `detail`): the first question's name in presentation form,
+  with a trailing dot; `.`, `\` and non-printable bytes are escaped (`\.`,
+  `\\`, `\DDD`)
+- `qtype`: `A`, `AAAA`, `TXT`, ... or `TYPEn`; absent when the name did not end
+  inside the packet
+- `server`: destination address and port (`10.0.0.2:53`, `[::1]:53`)
+- `protocol`: `udp`
+- `truncated`: the name is longer than the 256 wire bytes read; `qname` holds
+  the part that was read
+- `malformed`: the packet is not a query with a question (shorter than the
+  header, a response, no question, a compression pointer in the name, or the
+  payload ends inside the name or before the type)
+
+Only the header and the first question are read; answers are not parsed. Sends
+are seen in `udp_sendmsg`/`udpv6_sendmsg`, so `send`, `sendto`, `sendmsg`,
+`sendmmsg` and `write` on a connected socket are all covered; for a message
+split across several iovecs only the first segment is read. DNS over TCP,
+DoT and DoH are not reported. Question names can contain user data, so the
+probe stays opt-in.
 
 **Network SUMMARY fields (`--trace-net`):**
 - `type`: `NET_BIND`, `NET_LISTEN`, `NET_CONNECT`, or `NET_ACCEPT`

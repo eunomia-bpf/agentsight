@@ -129,6 +129,9 @@ enum DebugCommand {
         /// Capture bind/connect attempts, listeners, and accepted peers.
         #[arg(long)]
         trace_net: bool,
+        /// Report DNS questions sent over UDP to port 53 (name, type, server).
+        #[arg(long)]
+        trace_dns: bool,
         /// Enable stdio payload monitoring (requires --pid)
         #[arg(long, requires = "pid")]
         stdio: bool,
@@ -315,6 +318,7 @@ pub(crate) async fn run(
             ssl_raw_data,
             process,
             trace_net,
+            trace_dns,
             stdio,
             stdio_uid,
             stdio_comm,
@@ -352,6 +356,7 @@ pub(crate) async fn run(
                     ssl_raw_data: *ssl_raw_data,
                     process: *process,
                     trace_net: *trace_net,
+                    trace_dns: *trace_dns,
                     stdio: *stdio,
                     stdio_uid: *stdio_uid,
                     stdio_comm: stdio_comm.clone(),
