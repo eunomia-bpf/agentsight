@@ -227,6 +227,28 @@ pub struct BinaryExecutor {
     binary_path: String,
     additional_args: Vec<String>,
     runner_name: Option<String>,
+    command_prefix: Vec<String>,
+}
+
+/// Program and arguments that start a probe. A non-empty `prefix` runs the
+/// probe through another command (for example `limactl shell <vm> -- sudo -n`),
+/// which then owns privilege handling, so local sudo is not added.
+fn probe_command_argv(
+    prefix: &[String],
+    needs_sudo: bool,
+    binary_path: &str,
+    args: &[String],
+) -> Vec<String> {
+    let mut argv = Vec::with_capacity(prefix.len() + args.len() + 3);
+    if !prefix.is_empty() {
+        argv.extend(prefix.iter().cloned());
+    } else if needs_sudo {
+        argv.push("sudo".to_string());
+        argv.push("-n".to_string());
+    }
+    argv.push(binary_path.to_string());
+    argv.extend(args.iter().cloned());
+    argv
 }
 
 impl BinaryExecutor {
@@ -235,7 +257,25 @@ impl BinaryExecutor {
             binary_path,
             additional_args: Vec::new(),
             runner_name: None,
+            command_prefix: Vec::new(),
         }
+    }
+
+    /// Run the probe through `prefix` instead of spawning it directly. The
+    /// binary path then names the probe as the prefix command sees it.
+    pub fn with_command_prefix(mut self, prefix: Vec<String>) -> Self {
+        self.command_prefix = prefix;
+        self
+    }
+
+    /// Program and arguments this executor starts.
+    pub fn command_argv(&self) -> Vec<String> {
+        probe_command_argv(
+            &self.command_prefix,
+            self.command_prefix.is_empty() && needs_sudo(),
+            &self.binary_path,
+            &self.additional_args,
+        )
     }
 
     pub fn with_args(mut self, args: &[String]) -> Self {
@@ -257,41 +297,23 @@ impl BinaryExecutor {
     /// eBPF programs get the privileges they need while the parent process
     /// (and the user's agent) stay unprivileged.
     pub async fn get_json_stream(&self) -> Result<JsonStream, RunnerError> {
-        let needs_sudo = needs_sudo();
+        // With a command prefix the probe runs elsewhere (inside a VM), so
+        // local sudo and process-group signalling through sudo do not apply.
+        let needs_sudo = self.command_prefix.is_empty() && needs_sudo();
+        let argv = probe_command_argv(
+            &self.command_prefix,
+            needs_sudo,
+            &self.binary_path,
+            &self.additional_args,
+        );
+        log::info!("Executing binary: {}", argv.join(" "));
 
-        if needs_sudo {
-            log::info!(
-                "Executing binary (via sudo): {} {}",
-                self.binary_path,
-                self.additional_args.join(" ")
-            );
-        } else if self.additional_args.is_empty() {
-            log::info!("Executing binary: {}", self.binary_path);
-        } else {
-            log::info!(
-                "Executing binary: {} {}",
-                self.binary_path,
-                self.additional_args.join(" ")
-            );
-        }
-
-        let mut cmd = if needs_sudo {
-            let mut c = TokioCommand::new("sudo");
-            c.arg("-n").arg(&self.binary_path);
-            c
-        } else {
-            TokioCommand::new(&self.binary_path)
-        };
+        let mut cmd = TokioCommand::new(&argv[0]);
+        cmd.args(&argv[1..]);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-
-        // Add additional arguments if any
-        if !self.additional_args.is_empty() {
-            cmd.args(&self.additional_args);
-            debug!("Added arguments: {:?}", self.additional_args);
-        }
 
         let mut child = cmd.spawn().map_err(|e| {
             Box::new(std::io::Error::other(format!(
@@ -582,6 +604,36 @@ impl Runner for BinaryRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_argv_adds_sudo_only_without_a_prefix() {
+        let args = vec!["-m".to_string(), "1".to_string()];
+        assert_eq!(
+            probe_command_argv(&[], false, "/p", &args),
+            ["/p", "-m", "1"]
+        );
+        assert_eq!(
+            probe_command_argv(&[], true, "/p", &args),
+            ["sudo", "-n", "/p", "-m", "1"]
+        );
+        let prefix: Vec<String> = ["limactl", "shell", "vm", "--", "sudo", "-n"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(
+            probe_command_argv(&prefix, true, "/opt/process", &args),
+            [
+                "limactl",
+                "shell",
+                "vm",
+                "--",
+                "sudo",
+                "-n",
+                "/opt/process",
+                "-m",
+                "1"
+            ]
+        );
+    }
 
     #[test]
     fn sudo_startup_exit_message_names_noninteractive_sudo() {

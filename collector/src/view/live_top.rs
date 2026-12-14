@@ -25,6 +25,9 @@ pub(crate) struct LiveCaptureSnapshot {
     root_start_identity: Option<u64>,
     root_comm: Option<String>,
     root_exited: bool,
+    /// Set when the capture runs in a guest (a Lima VM): its PIDs are the
+    /// guest's and never match host processes.
+    guest_label: Option<String>,
 }
 
 impl Default for LiveCaptureSnapshot {
@@ -38,6 +41,7 @@ impl Default for LiveCaptureSnapshot {
             root_start_identity: None,
             root_comm: None,
             root_exited: false,
+            guest_label: None,
         }
     }
 }
@@ -53,6 +57,7 @@ impl LiveCaptureSnapshot {
             root_start_identity: None,
             root_comm: None,
             root_exited: false,
+            guest_label: None,
         }
     }
 
@@ -71,6 +76,7 @@ impl LiveCaptureSnapshot {
             root_start_identity: None,
             root_comm: None,
             root_exited: false,
+            guest_label: None,
         }
     }
 
@@ -81,6 +87,11 @@ impl LiveCaptureSnapshot {
     ) -> Self {
         self.root_pid = root_pid;
         self.root_start_identity = root_start_identity;
+        self
+    }
+
+    pub(crate) fn with_guest(mut self, guest_label: Option<String>) -> Self {
+        self.guest_label = guest_label;
         self
     }
 
@@ -310,6 +321,7 @@ impl LiveView {
             .collect::<Vec<_>>();
         let fd_paths_by_process = procfs::collect_fd_paths(&process_trees);
         let ebpf_path_by_process = capture
+            .filter(|capture| capture.guest_label.is_none())
             .map(|capture| ebpf_paths_by_process(capture, &process_trees))
             .unwrap_or_default();
         let matches = self.matcher.match_sessions(
@@ -449,8 +461,12 @@ impl LiveView {
             .collect();
         rows.extend(remaining_live);
 
-        if let Some(capture) = capture {
-            apply_live_capture(&mut rows, sample, capture, &children);
+        match capture {
+            Some(capture) if capture.guest_label.is_some() => {
+                rows.extend(guest_capture_rows(capture));
+            }
+            Some(capture) => apply_live_capture(&mut rows, sample, capture, &children),
+            None => {}
         }
 
         let local_summary = &session_snapshot.summary;
@@ -709,6 +725,96 @@ fn apply_live_capture(
     {
         row.unattributed += unattributed;
     }
+}
+
+/// Rows for a capture whose PIDs belong to a guest. Guest PIDs share no
+/// number space with host processes, so events are grouped by guest process
+/// tree (the top-most ancestor the capture saw) and shown as rows of their own
+/// instead of being joined to host rows.
+fn guest_capture_rows(capture: &LiveCaptureSnapshot) -> Vec<AgentTopRow> {
+    let label = capture.guest_label.as_deref().unwrap_or("guest");
+    let nodes = capture
+        .snapshot
+        .process_nodes
+        .iter()
+        .map(|node| (node.pid, node))
+        .collect::<HashMap<_, _>>();
+    let guest_root = |pid: u32| {
+        let mut root = pid;
+        let mut seen = HashSet::from([pid]);
+        while let Some(parent) = nodes.get(&root).and_then(|node| node.ppid)
+            && nodes.contains_key(&parent)
+            && seen.insert(parent)
+        {
+            root = parent;
+        }
+        root
+    };
+    let mut by_root: std::collections::BTreeMap<u32, (AuditCounters, HashSet<u32>)> =
+        std::collections::BTreeMap::new();
+    for event in &capture.snapshot.audit_events {
+        let Some(pid) = event.pid else {
+            continue;
+        };
+        let entry = by_root.entry(guest_root(pid)).or_default();
+        observe_audit_counters(&mut entry.0, event);
+        entry.1.insert(pid);
+    }
+    by_root
+        .into_iter()
+        .filter(|(_, (counters, _))| {
+            counters.process_execs > 0
+                || counters.process_exits > 0
+                || counters.process_exit_failure > 0
+                || counters.file_events > 0
+                || counters.network_events > 0
+        })
+        .map(|(root, (counters, pids))| {
+            let comm = nodes
+                .get(&root)
+                .and_then(|node| node.comm.as_deref())
+                .or_else(|| {
+                    capture
+                        .snapshot
+                        .audit_events
+                        .iter()
+                        .find(|event| event.pid == Some(root))
+                        .and_then(|event| event.comm.as_deref())
+                })
+                .unwrap_or("process");
+            let command = format!("{comm} ({label})");
+            let mut row = AgentTopRow {
+                session_id: None,
+                session: format!("guest:{root}"),
+                agent: process_select::agent_label_from_command(comm, &command),
+                pid: None,
+                model: None,
+                age_s: None,
+                cpu_percent: 0.0,
+                rss_mb: 0,
+                processes: pids.len(),
+                tokens: None,
+                tools: 0,
+                execs: counters.process_execs,
+                exits: counters.process_exits,
+                failures: counters.process_exit_failure,
+                files: counters.file_events,
+                network: counters.network_events,
+                unattributed: 0,
+                trace: String::new(),
+                command,
+                workspace: None,
+                last_message_at: None,
+                tool_breakdown: Vec::new(),
+                file_breakdown: Vec::new(),
+                process_details: Vec::new(),
+                plan: Vec::new(),
+                subscription: None,
+            };
+            row.add_trace(capture.trace_token);
+            row
+        })
+        .collect()
 }
 
 fn capture_only_root_row(capture: &LiveCaptureSnapshot, root_pid: u32) -> AgentTopRow {
@@ -1169,6 +1275,111 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
             vec![(1, vec![1]), (2, vec![2, 3])]
+        );
+    }
+
+    #[test]
+    fn guest_capture_gets_its_own_rows_and_never_joins_host_pids() {
+        let event =
+            |id: &str, pid: u32, audit_type: &str, action: &str| crate::model::AuditEventRow {
+                sandbox_id: None,
+                id: id.to_string(),
+                timestamp_ms: 1,
+                audit_type: audit_type.to_string(),
+                pid: Some(pid),
+                comm: Some("node".to_string()),
+                subject: Some("/work/a".to_string()),
+                action: Some(action.to_string()),
+                target: None,
+                status: Some("ok".to_string()),
+                summary: None,
+                details: json!({}),
+                view_source: "view".to_string(),
+                confidence: Some(0.75),
+            };
+        let node = |pid: u32, ppid: u32, comm: &str| crate::model::ProcessNodeRow {
+            sandbox_id: None,
+            id: format!("p{pid}"),
+            pid,
+            ppid: Some(ppid),
+            root_pid: None,
+            start_timestamp_ms: Some(1),
+            end_timestamp_ms: None,
+            comm: Some(comm.to_string()),
+            command: None,
+            argv: Vec::new(),
+            cwd: None,
+            exit_code: None,
+            status: None,
+            view_source: "view".to_string(),
+            confidence: None,
+        };
+        // Guest: claude (40) spawned node (42), which opened a file twice.
+        // Host: an unrelated claude whose child also has PID 42.
+        let snapshot = Snapshot {
+            process_nodes: vec![node(40, 1, "claude"), node(42, 40, "node")],
+            audit_events: vec![
+                event("e", 42, "process", "exec"),
+                event("f1", 42, "file", "open"),
+                event("f2", 42, "file", "open"),
+            ],
+            ..Snapshot::empty("capture")
+        };
+        let capture =
+            LiveCaptureSnapshot::new(snapshot, 0).with_guest(Some("Lima VM default".to_string()));
+        let sample = LiveSample {
+            procs: BTreeMap::from([
+                (
+                    41,
+                    ProcInfo {
+                        pid: 41,
+                        comm: "claude".to_string(),
+                        starttime_ticks: 10,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    42,
+                    ProcInfo {
+                        pid: 42,
+                        ppid: 41,
+                        comm: "node".to_string(),
+                        starttime_ticks: 11,
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let options = TopOptions {
+            pid: None,
+            comm: None,
+            sort: "cpu".to_string(),
+            view: "all".to_string(),
+        };
+
+        let top = LiveView::default().build_top(
+            &sample,
+            Some(&capture),
+            &Snapshot::empty("sessions"),
+            &options,
+        );
+
+        let host = top.rows.iter().find(|row| row.pid == Some(41)).unwrap();
+        assert_eq!((host.execs, host.files), (0, 0));
+        assert!(!host.evidence().ebpf);
+        let guest = top
+            .rows
+            .iter()
+            .find(|row| row.session == "guest:40")
+            .unwrap();
+        assert_eq!(guest.pid, None);
+        assert_eq!((guest.execs, guest.files, guest.processes), (1, 2, 1));
+        assert_eq!(guest.command, "claude (Lima VM default)");
+        assert!(guest.evidence().ebpf);
+        assert_eq!(
+            top.rows.iter().map(|row| row.unattributed).sum::<usize>(),
+            0
         );
     }
 
