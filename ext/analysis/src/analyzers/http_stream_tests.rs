@@ -270,7 +270,7 @@ async fn long_http1_sse_drains_body_without_hitting_the_whole_message_limit() {
 }
 
 #[tokio::test]
-async fn compressed_sse_keeps_the_existing_whole_body_decompression_path() {
+async fn compressed_sse_with_content_length_is_decoded() {
     use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -282,6 +282,55 @@ async fn compressed_sse_keeps_the_existing_whole_body_decompression_path() {
     assert_eq!(output.len(), 2);
     assert_eq!(output[1].data["text_content"], "decoded");
     assert_eq!(output[1].data["incomplete"], false);
+}
+
+#[tokio::test]
+async fn long_gzip_sse_is_decoded_incrementally_past_the_whole_message_limit() {
+    // A gzip SSE body of more than 1 MiB compressed (a comment of noise, then
+    // the delta), sent as chunked records with a flush per SSE event. The
+    // whole-body path would stop at the 1 MiB message cap.
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    let mut noise = Vec::with_capacity(2_000_000);
+    let mut seed: u32 = 1;
+    noise.push(b':');
+    while noise.len() < 2_000_000 {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        noise.push(b' ' + (seed >> 16) as u8 % 95);
+    }
+    noise.extend(b"\n\n");
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut records = Vec::new();
+    for event in [&noise[..], &delta("gzip", "decoded")[..]] {
+        encoder.write_all(event).unwrap();
+        encoder.flush().unwrap();
+        let bytes = std::mem::take(encoder.get_mut());
+        for piece in bytes.chunks(200_000) {
+            records.push(transfer_chunk(piece));
+        }
+    }
+    let mut last = transfer_chunk(&encoder.finish().unwrap());
+    last.extend(b"0\r\n\r\n");
+    records.push(last);
+    let compressed: usize = records.iter().map(Vec::len).sum();
+    assert!(compressed > MAX_HTTP1_BUFFER_BYTES, "{compressed}");
+
+    let mut input = vec![
+        request(1, "0xa"),
+        ssl(2, "0xa", "READ",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"),
+    ];
+    for (index, record) in records.iter().enumerate() {
+        input.push(ssl(3 + index as u64, "0xa", "READ", record));
+    }
+    let output = pipeline(input).await;
+    assert_eq!(output.len(), 2, "{output:#?}");
+    assert_eq!(output[1].data["text_content"], "decoded");
+    assert_eq!(output[1].data["incomplete"], false);
+    assert_eq!(
+        output[0].data["http_exchange_id"],
+        output[1].data["http_exchange_id"]
+    );
 }
 
 #[tokio::test]

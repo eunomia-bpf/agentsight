@@ -44,9 +44,10 @@ bytes buffered so far.
   correlation records for affected streams.
 * The stage-2 baseline converts complete HTTP bodies into SSE aggregates while
   preserving exchange evidence. [Stage 3](sse-aggregation.md) additionally binds
-  known, uncompressed SSE responses at header completion and emits incremental
-  body chunks for bounded aggregation by exchange. Ordinary HTTP, compressed
-  bodies, and legacy routing retain their complete-body paths.
+  known SSE responses (uncompressed, or with one gzip/deflate/br/zstd coding
+  decoded incrementally by `HTTPDecompressor`) at header completion and emits
+  incremental body chunks for bounded aggregation by exchange. Ordinary HTTP,
+  other compressed bodies, and legacy routing retain their complete-body paths.
 
 ## Derived event fields
 
@@ -139,7 +140,7 @@ realigned and stops matching the connection). Buffered fragment provenance is ca
 direction, and HTTP/1 pending request queues at 1,024. Materialization retains
 at most 16,384 pending exchanges with a
 five-minute expiry. Exceeding limits produces terminal evidence rather than a
-successful association. Stage 3 drains uncompressed SSE incrementally, allowing
+successful association. Stage 3 drains SSE incrementally, allowing
 the overall response to exceed the HTTP whole-message bound, but a single
 HTTP/1 transfer chunk still needs complete framing within the buffer. SSE has
 its own [retention limits and partial-result contract](sse-aggregation.md);

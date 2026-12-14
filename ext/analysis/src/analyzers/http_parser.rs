@@ -1212,15 +1212,20 @@ impl HTTP1SseStream {
     }
 }
 
-fn is_uncompressed_sse(headers: &HashMap<String, String>) -> bool {
+/// An SSE response streamed as body chunks: uncompressed, or with one
+/// content coding that `HTTPDecompressor` can decode incrementally.
+fn is_streamed_sse(headers: &HashMap<String, String>) -> bool {
     headers.get("content-type").is_some_and(|value| {
         value
             .split(';')
             .next()
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-    }) && headers
-        .get("content-encoding")
-        .is_none_or(|value| value.eq_ignore_ascii_case("identity"))
+    }) && headers.get("content-encoding").is_none_or(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "identity" | "gzip" | "x-gzip" | "deflate" | "br" | "zstd"
+        )
+    })
 }
 
 fn start_http1_sse(buffer: &[u8]) -> Option<(HTTP1SseStream, usize)> {
@@ -1234,7 +1239,7 @@ fn start_http1_sse(buffer: &[u8]) -> Option<(HTTP1SseStream, usize)> {
         || !message
             .status_code
             .is_some_and(|code| code >= 200 && code != 204 && code != 304)
-        || !is_uncompressed_sse(&message.headers)
+        || !is_streamed_sse(&message.headers)
     {
         return None;
     }
@@ -2126,7 +2131,7 @@ impl HTTP2State {
                             }
                         }
                         HTTP2Direction::Response => {
-                            if connection.exact && is_uncompressed_sse(&state.response_headers) {
+                            if connection.exact && is_streamed_sse(&state.response_headers) {
                                 if !state.response_emitted {
                                     let ended = frame.flags & 0x1 != 0;
                                     let mut output = create_http2_response_event(
@@ -2201,7 +2206,7 @@ impl HTTP2State {
                             if frame.flags & 0x1 == 0
                                 && direction == HTTP2Direction::Response
                                 && connection.exact
-                                && is_uncompressed_sse(&state.response_headers)
+                                && is_streamed_sse(&state.response_headers)
                                 && !state.response_emitted
                             {
                                 let mut output = create_http2_response_event(
@@ -2317,7 +2322,7 @@ impl HTTP2State {
                             if !pending.end_stream
                                 && pending.direction == HTTP2Direction::Response
                                 && connection.exact
-                                && is_uncompressed_sse(&state.response_headers)
+                                && is_streamed_sse(&state.response_headers)
                                 && !state.response_emitted
                             {
                                 let mut output = create_http2_response_event(
@@ -2722,7 +2727,7 @@ fn create_http2_response_event(
         body_captured_bytes: None,
     }
     .to_event(original_event);
-    if connection.exact && is_uncompressed_sse(&state.response_headers) {
+    if connection.exact && is_streamed_sse(&state.response_headers) {
         set_response_chunk(&mut output, &state.response_body, true, include_raw_data);
     }
     output
