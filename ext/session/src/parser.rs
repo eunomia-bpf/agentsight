@@ -232,21 +232,31 @@ fn count_session_dirs_in_roots(
             .map(|root| (AGENT_ANTIGRAVITY, root)),
     );
     roots
-    .into_iter()
-    .filter_map(|(agent, dir)| {
-        let (mut sessions, mut bytes) = (0usize, 0u64);
-        walk_agent_files(agent, &dir, &mut |_, meta| {
-            sessions += 1;
-            bytes += meta.len();
-        });
-        (sessions > 0).then_some(SessionDirStat {
-            agent,
-            dir,
-            sessions,
-            bytes,
+        .into_iter()
+        .filter_map(|(agent, dir)| {
+            let (mut sessions, mut bytes) = (0usize, 0u64);
+            // An Antigravity conversation can have both transcript.jsonl and
+            // transcript_full.jsonl; discovery keeps one, so count it once.
+            let mut antigravity_ids = BTreeSet::new();
+            walk_agent_files(agent, &dir, &mut |path, meta| {
+                bytes += meta.len();
+                if agent == AGENT_ANTIGRAVITY {
+                    if let Some(id) = antigravity_session_id(path) {
+                        if !antigravity_ids.insert(id) {
+                            return;
+                        }
+                    }
+                }
+                sessions += 1;
+            });
+            (sessions > 0).then_some(SessionDirStat {
+                agent,
+                dir,
+                sessions,
+                bytes,
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 pub fn session_candidate_from_path(path: &Path) -> Option<SessionCandidate> {
@@ -1875,10 +1885,8 @@ fn parse_antigravity_jsonl(
             acc.last_message_at = Some(created_at.to_string());
         }
         if acc.cwd.is_none() {
-            acc.cwd = antigravity_string_field(
-                &record,
-                &["cwd", "Cwd", "working_directory", "workdir"],
-            );
+            acc.cwd =
+                antigravity_string_field(&record, &["cwd", "Cwd", "working_directory", "workdir"]);
         }
         if acc.model.is_none() {
             acc.model = antigravity_string_field(&record, &["model", "model_name"]);
@@ -3677,7 +3685,10 @@ fn antigravity_tool_input(value: &Value) -> Value {
     };
 
     for (target, aliases) in [
-        ("command", &["Command", "command"][..]),
+        (
+            "command",
+            &["Command", "command", "CommandLine", "command_line"][..],
+        ),
         ("cwd", &["Cwd", "cwd"][..]),
         ("file_path", &["TargetFile", "target_file", "file_path"][..]),
         ("text", &["CodeContent", "code_content", "text"][..]),
@@ -5304,6 +5315,59 @@ mod tests {
         assert_eq!(agent_source_for_path(&ide), Some(AGENT_ANTIGRAVITY));
         assert_eq!(agent_source_for_path(&gemini), Some(AGENT_GEMINI));
         assert_eq!(antigravity_session_id(&ide), Some("two".to_string()));
+    }
+
+    #[test]
+    fn antigravity_run_command_maps_command_line() {
+        let path = PathBuf::from(
+            "/home/dev/.gemini/antigravity-cli/brain/conv-run/.system_generated/logs/transcript.jsonl",
+        );
+        let content = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-06-28T10:04:18Z","content":"<USER_REQUEST>run the tests</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-06-28T10:04:20Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test -p agent-session","Cwd":"/repo"}}]}"#,
+        );
+
+        let session = parse_session_content(AGENT_ANTIGRAVITY, &path, UNIX_EPOCH, content)
+            .expect("Antigravity session");
+        assert_eq!(session.tools.get("run_command"), Some(&1));
+        assert_eq!(session.events.tools.len(), 1);
+        assert_eq!(
+            session.events.tools[0].command,
+            "cargo test -p agent-session"
+        );
+    }
+
+    #[test]
+    fn antigravity_session_with_both_transcripts_counts_once() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "agentsight-antigravity-home-{}-{unique}",
+            std::process::id()
+        ));
+        let home = root.join("profile");
+        let logs = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let line = r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-06-28T10:04:18Z","content":"<USER_REQUEST>hi</USER_REQUEST>"}"#;
+        fs::write(logs.join("transcript.jsonl"), line).unwrap();
+        fs::write(logs.join("transcript_full.jsonl"), line).unwrap();
+
+        let candidates =
+            discover_session_files_in_roots(&home, &home.join(".codex"), &home.join(".codebuddy"));
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, logs.join("transcript_full.jsonl"));
+
+        let stats =
+            count_session_dirs_in_roots(&home, &home.join(".codex"), &home.join(".codebuddy"));
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].agent, AGENT_ANTIGRAVITY);
+        assert_eq!(stats[0].sessions, 1);
+        assert_eq!(stats[0].bytes, 2 * line.len() as u64);
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
