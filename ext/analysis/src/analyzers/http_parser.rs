@@ -157,6 +157,16 @@ struct HTTP2State {
     streams: HashMap<u32, HTTP2StreamState>,
     pending_headers: HashMap<(HTTP2Direction, u32), PendingHTTP2Headers>,
     goaway_last_stream_id: Option<u32>,
+    /// Bytes of a DATA frame cut by capture loss that must be discarded
+    /// before the next frame header, per direction.
+    request_skip: usize,
+    response_skip: usize,
+    /// Directions of streams whose DATA was cut by capture loss. Their later
+    /// frames are consumed (HEADERS still update HPACK) but not emitted.
+    lost_streams: HashSet<(HTTP2Direction, u32)>,
+    /// Set when a truncated record could not be realigned to a frame
+    /// boundary; the caller then stops matching the connection.
+    loss_unrecoverable: bool,
 }
 
 #[derive(Default)]
@@ -183,6 +193,10 @@ impl Default for HTTP2State {
             streams: HashMap::new(),
             pending_headers: HashMap::new(),
             goaway_last_stream_id: None,
+            request_skip: 0,
+            response_skip: 0,
+            lost_streams: HashSet::new(),
+            loss_unrecoverable: false,
         }
     }
 }
@@ -692,9 +706,12 @@ impl HTTPParser {
                 .get("bytes_lost")
                 .and_then(serde_json::Value::as_u64)
                 .is_some_and(|n| n > 0);
+        // An HTTP/2 connection already being parsed handles a cut record
+        // itself: a loss inside one DATA frame's payload can be skipped.
         if connection.exact
             && capture_cut
             && !self.http1.contains_key(&connection.id)
+            && !self.http2.contains_key(&connection.id)
             && !looks_like_http1_fragment(&data_bytes)
         {
             terminal_events.extend(self.terminate_connection_state(
@@ -720,6 +737,7 @@ impl HTTPParser {
             if let Some(events) =
                 state.handle_event(&connection, &event, &data_bytes, self.include_raw_data)
             {
+                let loss_unrecoverable = std::mem::take(&mut state.loss_unrecoverable);
                 let unreliable = events
                     .iter()
                     .find_map(|output| {
@@ -731,8 +749,12 @@ impl HTTPParser {
                                 matches!(*reason, "protocol_error" | "truncated" | "evicted")
                             })
                     })
-                    .map(str::to_string);
+                    .map(str::to_string)
+                    .or_else(|| loss_unrecoverable.then(|| "capture_loss".to_string()));
                 terminal_events.extend(events);
+                if loss_unrecoverable {
+                    terminal_events.push(event.clone());
+                }
                 if let Some(reason) = unreliable {
                     terminal_events.extend(self.terminate_connection_state(
                         &event,
@@ -1980,6 +2002,40 @@ impl HTTP2State {
                 .and_then(|v| v.as_str())
                 .unwrap_or(""),
         )?;
+        // A record cut inside the capture; only known lengths can realign.
+        let lost = connection
+            .exact
+            .then(|| {
+                let bytes_lost = original_event
+                    .data
+                    .get("bytes_lost")
+                    .and_then(serde_json::Value::as_u64);
+                let truncated = original_event.data["truncated"] == true
+                    || bytes_lost.is_some_and(|lost| lost > 0);
+                truncated.then_some(bytes_lost.map(|lost| lost as usize))
+            })
+            .flatten();
+        let mut bytes = bytes;
+        let skip = match direction {
+            HTTP2Direction::Request => &mut self.request_skip,
+            HTTP2Direction::Response => &mut self.response_skip,
+        };
+        if *skip > 0 {
+            let discarded = (*skip).min(bytes.len());
+            *skip -= discarded;
+            bytes = &bytes[discarded..];
+            if *skip > 0 {
+                match lost {
+                    None => {}
+                    Some(Some(lost)) if lost <= *skip => *skip -= lost,
+                    Some(_) => {
+                        *skip = 0;
+                        self.loss_unrecoverable = true;
+                    }
+                }
+                return Some(Vec::new());
+            }
+        }
         let remainder_len = match direction {
             HTTP2Direction::Request => self.request_remainder.len(),
             HTTP2Direction::Response => self.response_remainder.len(),
@@ -2008,7 +2064,33 @@ impl HTTP2State {
         };
         buffered.extend_from_slice(bytes);
         let (frames, consumed) = parse_http2_frame_prefix(&buffered)?;
-        let remainder = buffered[consumed..].to_vec();
+        let mut remainder = buffered[consumed..].to_vec();
+        // The lost bytes followed the kept ones. They can be skipped only
+        // when they all fall inside the payload of the DATA frame the kept
+        // bytes end in: no frame header and no HPACK block is among them.
+        let mut cut_stream = None;
+        let mut cut_len = 0;
+        if let Some(lost) = lost.filter(|lost| *lost != Some(0)) {
+            match lost.and_then(|lost| data_frame_loss(&remainder, lost)) {
+                Some((stream_id, ends_stream, rest)) => {
+                    match direction {
+                        HTTP2Direction::Request => self.request_skip = rest,
+                        HTTP2Direction::Response => self.response_skip = rest,
+                    }
+                    cut_len = remainder.len();
+                    remainder.clear();
+                    cut_stream = Some((stream_id, ends_stream));
+                }
+                None => {
+                    match direction {
+                        HTTP2Direction::Request => self.request_remainder.clear(),
+                        HTTP2Direction::Response => self.response_remainder.clear(),
+                    }
+                    self.loss_unrecoverable = true;
+                    return Some(Vec::new());
+                }
+            }
+        }
         match direction {
             HTTP2Direction::Request => self.request_remainder = remainder,
             HTTP2Direction::Response => self.response_remainder = remainder,
@@ -2043,6 +2125,18 @@ impl HTTP2State {
                     "protocol_error",
                     "missing_continuation",
                 ));
+                break;
+            }
+            if frame.stream_id != 0 && self.lost_streams.contains(&(direction, key)) {
+                let metadata = match direction {
+                    HTTP2Direction::Request => &mut self.request_metadata,
+                    HTTP2Direction::Response => &mut self.response_metadata,
+                };
+                metadata.consume(9 + frame.payload.len(), &mut MessageMetadata::default());
+                if self.consume_lost_stream_frame(direction, &frame) {
+                    continue;
+                }
+                self.loss_unrecoverable = true;
                 break;
             }
             if frame.stream_id != 0
@@ -2447,11 +2541,75 @@ impl HTTP2State {
             }
         }
 
+        if let Some((stream_id, ends_stream)) = cut_stream {
+            let metadata = match direction {
+                HTTP2Direction::Request => &mut self.request_metadata,
+                HTTP2Direction::Response => &mut self.response_metadata,
+            };
+            metadata.consume(cut_len, &mut MessageMetadata::default());
+            // The exchange on this stream ends here as lost; the rest of its
+            // frames are consumed without being emitted.
+            let stream = self.streams.remove(&stream_id);
+            self.pending_headers
+                .retain(|(_, pending_stream_id), _| *pending_stream_id != stream_id);
+            if !ends_stream {
+                self.lost_streams.insert((direction, stream_id));
+            }
+            let other_done = match direction {
+                // A response follows the request, so it is still to come.
+                HTTP2Direction::Request => false,
+                HTTP2Direction::Response => stream.is_some_and(|state| state.request_emitted),
+            };
+            let other = match direction {
+                HTTP2Direction::Request => HTTP2Direction::Response,
+                HTTP2Direction::Response => HTTP2Direction::Request,
+            };
+            if !other_done {
+                self.lost_streams.insert((other, stream_id));
+            }
+            events.push(http2_terminal_event(
+                original_event,
+                connection,
+                stream_id,
+                "capture_loss",
+            ));
+            if self.lost_streams.len() > MAX_HTTP2_STREAMS {
+                self.loss_unrecoverable = true;
+            }
+        }
+
         Some(if events.is_empty() {
             Vec::new()
         } else {
             events
         })
+    }
+
+    /// Consumes a frame of a stream direction cut by capture loss. A header
+    /// block is still decoded, since HPACK state is shared by the connection.
+    /// Returns false when the frame cannot be consumed safely.
+    fn consume_lost_stream_frame(&mut self, direction: HTTP2Direction, frame: &HTTP2Frame) -> bool {
+        let key = (direction, frame.stream_id);
+        match frame.frame_type {
+            0x0 => {}
+            0x1 if frame.flags & 0x4 != 0 => {
+                // A failed decode resets the decoder, as for any stream.
+                let _ =
+                    self.decode_headers(direction, headers_payload(frame.flags, &frame.payload));
+            }
+            // A header block continued in CONTINUATION frames.
+            0x1 | 0x9 => return false,
+            0x3 => {
+                self.lost_streams
+                    .retain(|(_, stream_id)| *stream_id != frame.stream_id);
+                return true;
+            }
+            _ => return true,
+        }
+        if frame.flags & 0x1 != 0 {
+            self.lost_streams.remove(&key);
+        }
+        true
     }
 
     fn decode_headers(
@@ -2553,6 +2711,22 @@ fn parse_http2_frame_prefix(mut bytes: &[u8]) -> Option<(Vec<HTTP2Frame>, usize)
     let consumed = prefix_len + offset;
     debug_assert!(consumed <= original_len);
     Some((frames, consumed))
+}
+
+/// For the partial frame left after the kept bytes of a cut record: when it
+/// is a DATA frame whose payload has room for all `lost` bytes, returns its
+/// stream, whether it ends the stream, and how many of its bytes are still
+/// to come after the lost ones.
+fn data_frame_loss(partial: &[u8], lost: usize) -> Option<(u32, bool, usize)> {
+    let header = partial.get(..9)?;
+    let length = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+    let stream_id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+    if header[3] != 0x0 || stream_id == 0 {
+        return None;
+    }
+    let missing = length.checked_sub(partial.len() - 9)?;
+    let rest = missing.checked_sub(lost)?;
+    Some((stream_id, header[4] & 0x1 != 0, rest))
 }
 
 #[cfg(test)]
@@ -3278,6 +3452,153 @@ sec-websocket-extensions: permessage-deflate\r\n\r\n"
             assert_eq!(events[0].data["correlation_method"], "h2_stream");
             assert_eq!(events[0].data["confidence"], 1.0);
         }
+    }
+
+    /// Requests on streams 1, 3 and 5 and the response bytes for streams 1
+    /// and 3, with stream 1's reply in a 50,000-byte DATA frame without
+    /// END_STREAM, followed by a final empty DATA frame that ends it.
+    fn http2_loss_exchange() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut request_encoder = HpackEncoder::new();
+        let mut response_encoder = HpackEncoder::new();
+        let mut request = |stream_id: u32| {
+            let mut bytes = frame(
+                0x1,
+                0x4,
+                stream_id,
+                &request_encoder.encode([
+                    (&b":method"[..], &b"POST"[..]),
+                    (&b":authority"[..], &b"api.openai.com"[..]),
+                    (&b":path"[..], &b"/v1/chat/completions"[..]),
+                ]),
+            );
+            bytes.extend(frame(0x0, 0x1, stream_id, br#"{"model":"m"}"#));
+            bytes
+        };
+        let mut requests = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        requests.extend(request(1));
+        requests.extend(request(3));
+        let late_request = request(5);
+        let mut response_headers = |stream_id: u32| {
+            frame(
+                0x1,
+                0x4,
+                stream_id,
+                &response_encoder.encode([
+                    (&b":status"[..], &b"200"[..]),
+                    (&b"content-type"[..], &b"application/json"[..]),
+                ]),
+            )
+        };
+        let mut responses = response_headers(1);
+        responses.extend(response_headers(3));
+        // Payload bytes that look like frame headers must not be read as any.
+        let mut big = Vec::new();
+        while big.len() < 50_000 {
+            big.extend(frame(0x1, 0x5, 7, b"x"));
+        }
+        big.truncate(50_000);
+        responses.extend(frame(0x0, 0x0, 1, &big));
+        let mut tail = frame(0x0, 0x1, 1, b"");
+        tail.extend(frame(0x0, 0x1, 3, br#"{"id":"three"}"#));
+        tail.extend(response_headers(5));
+        tail.extend(frame(0x0, 0x1, 5, br#"{"id":"five"}"#));
+        (requests, late_request, responses, tail)
+    }
+
+    #[tokio::test]
+    async fn http2_loss_inside_data_payload_ends_only_that_stream() {
+        let (requests, late_request, responses, tail) = http2_loss_exchange();
+        // The first response record keeps 1,000 bytes of stream 1's DATA
+        // payload and loses 30,000; the next record carries the remaining
+        // 19,000 payload bytes and then the later frames.
+        let data_start = responses.len() - 50_000;
+        let kept = data_start + 1_000;
+        let mut next = responses[kept + 30_000..].to_vec();
+        next.extend(&tail);
+        let output = run_parser(vec![
+            ssl_event_on(1, 7, "0xh2", "WRITE/SEND", requests),
+            cut_record(
+                ssl_event_on(2, 8, "0xh2", "READ/RECV", responses[..kept].to_vec()),
+                30_000,
+            ),
+            ssl_event_on(3, 8, "0xh2", "READ/RECV", next[..10_000].to_vec()),
+            ssl_event_on(4, 8, "0xh2", "READ/RECV", next[10_000..].to_vec()),
+            ssl_event_on(5, 7, "0xh2", "WRITE/SEND", late_request),
+        ])
+        .await;
+        let terminals: Vec<_> = output
+            .iter()
+            .filter(|event| event.source == "http_correlation")
+            .collect();
+        assert_eq!(terminals.len(), 1, "{output:#?}");
+        assert_eq!(terminals[0].data["stream_id"], 1);
+        assert_eq!(terminals[0].data["completion_reason"], "capture_loss");
+        // Stream 3 and stream 5, whose headers are HPACK-indexed against the
+        // earlier blocks, still pair.
+        for stream_id in [3, 5] {
+            let events: Vec<_> = parsed_http(&output)
+                .into_iter()
+                .filter(|event| event.data["stream_id"] == stream_id)
+                .collect();
+            assert_eq!(events.len(), 2, "stream {stream_id}: {output:#?}");
+            assert_eq!(
+                events[0].data["http_exchange_id"],
+                events[1].data["http_exchange_id"]
+            );
+        }
+        assert!(
+            parsed_http(&output)
+                .iter()
+                .all(|event| !(event.data["stream_id"] == 1
+                    && event.data["message_type"] == "response")),
+            "{output:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http2_loss_past_the_data_frame_stops_matching() {
+        let (requests, _, responses, tail) = http2_loss_exchange();
+        let kept = responses.len() - 50_000 + 1_000;
+        let output = run_parser(vec![
+            ssl_event_on(1, 7, "0xh2", "WRITE/SEND", requests),
+            // More was lost than the DATA frame had left: the next frame
+            // header was among the lost bytes.
+            cut_record(
+                ssl_event_on(2, 8, "0xh2", "READ/RECV", responses[..kept].to_vec()),
+                49_500,
+            ),
+            ssl_event_on(3, 8, "0xh2", "READ/RECV", tail),
+        ])
+        .await;
+        assert!(
+            parsed_http(&output)
+                .iter()
+                .all(|event| event.data["message_type"] != "response"),
+            "{output:#?}"
+        );
+        assert!(output.iter().any(|event| {
+            event.source == "http_correlation"
+                && event.data["stream_id"] == 3
+                && event.data["completion_reason"] == "capture_loss"
+        }));
+    }
+
+    #[test]
+    fn data_frame_loss_requires_the_loss_inside_one_data_payload() {
+        let data = frame(0x0, 0x1, 1, &[b'a'; 100]);
+        assert_eq!(data_frame_loss(&data[..20], 50), Some((1, true, 39)));
+        assert_eq!(data_frame_loss(&data[..20], 89), Some((1, true, 0)));
+        assert_eq!(data_frame_loss(&data[..20], 90), None);
+        // A partial frame header, a HEADERS frame, or stream 0.
+        assert_eq!(data_frame_loss(&data[..5], 1), None);
+        assert_eq!(
+            data_frame_loss(&frame(0x1, 0x4, 1, &[0; 10])[..12], 1),
+            None
+        );
+        assert_eq!(
+            data_frame_loss(&frame(0x0, 0x0, 0, &[0; 10])[..12], 1),
+            None
+        );
     }
 
     #[tokio::test]
