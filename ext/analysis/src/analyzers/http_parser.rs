@@ -2547,6 +2547,14 @@ impl HTTP2State {
                 HTTP2Direction::Response => &mut self.response_metadata,
             };
             metadata.consume(cut_len, &mut MessageMetadata::default());
+            if self.lost_streams.contains(&(direction, stream_id)) {
+                // A second cut on a stream already ended as lost: its
+                // terminal record and lost entries already exist.
+                if ends_stream {
+                    self.lost_streams.remove(&(direction, stream_id));
+                }
+                return Some(events);
+            }
             // The exchange on this stream ends here as lost; the rest of its
             // frames are consumed without being emitted.
             let stream = self.streams.remove(&stream_id);
@@ -3553,6 +3561,43 @@ sec-websocket-extensions: permessage-deflate\r\n\r\n"
                     && event.data["message_type"] == "response")),
             "{output:#?}"
         );
+    }
+
+    #[tokio::test]
+    async fn http2_second_loss_on_a_lost_stream_adds_no_terminal() {
+        let (requests, late_request, responses, tail) = http2_loss_exchange();
+        let kept = responses.len() - 50_000 + 1_000;
+        // The rest of stream 1's frame, then a second DATA frame on stream 1
+        // that is cut too, then the tail (whose empty DATA ends stream 1).
+        let mut next = responses[kept + 30_000..].to_vec();
+        let second = frame(0x0, 0x0, 1, &[b'y'; 5_000]);
+        next.extend(&second[..2_009]);
+        let mut rest = second[2_009 + 1_000..].to_vec();
+        rest.extend(&tail);
+        let output = run_parser(vec![
+            ssl_event_on(1, 7, "0xh2", "WRITE/SEND", requests),
+            cut_record(
+                ssl_event_on(2, 8, "0xh2", "READ/RECV", responses[..kept].to_vec()),
+                30_000,
+            ),
+            cut_record(ssl_event_on(3, 8, "0xh2", "READ/RECV", next), 1_000),
+            ssl_event_on(4, 8, "0xh2", "READ/RECV", rest),
+            ssl_event_on(5, 7, "0xh2", "WRITE/SEND", late_request),
+        ])
+        .await;
+        let terminals: Vec<_> = output
+            .iter()
+            .filter(|event| event.source == "http_correlation")
+            .collect();
+        assert_eq!(terminals.len(), 1, "{output:#?}");
+        assert_eq!(terminals[0].data["stream_id"], 1);
+        for stream_id in [3, 5] {
+            let paired = parsed_http(&output)
+                .into_iter()
+                .filter(|event| event.data["stream_id"] == stream_id)
+                .count();
+            assert_eq!(paired, 2, "stream {stream_id}: {output:#?}");
+        }
     }
 
     #[tokio::test]
