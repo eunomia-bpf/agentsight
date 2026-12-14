@@ -93,13 +93,23 @@ that body and the connection stays usable for later requests. Otherwise (chunked
 or close-delimited framing, an unreported or too-large loss, a loss that left no
 visible message start) the framing cannot be realigned: the connection's
 pending exchanges are terminated as `truncated` and matching stops until the
-connection is retired. Non-HTTP/1 protocols (HTTP/2 frames, WebSocket
-compression state) stop matching on any truncated record.
+connection is retired.
+
+On an HTTP/2 connection already being parsed, a truncated record that reports
+`bytes_lost` keeps the connection matching when all lost bytes fall inside the
+payload of the DATA frame the kept bytes end in: no frame header and no HPACK
+block can be among them. The rest of that frame is discarded, and the stream
+ends with a `capture_loss` terminal record instead of a response. Its later
+frames are consumed without being emitted; HEADERS on it are still decoded so
+the connection's HPACK state stays in step. Other streams on the connection
+keep pairing. Any other truncated HTTP/2 record (an unreported loss, or one
+that may cover a frame header) stops matching the connection, and so does any
+truncated record for WebSocket compression state.
 
 The ring-buffer failure counter is tracer-wide. A changed counter, including
 the final `CAPTURE_LOSS` record, invalidates all currently active connections'
 pending parser state. A truncated TLS payload invalidates its connection unless
-the HTTP/1 Content-Length recovery described above can realign it. Incremental
+the HTTP/1 or HTTP/2 recovery described above can realign it. Incremental
 SSE conservatively terminates as partial on truncation; it does not introduce
 additional framing recovery.
 Those connection lifetimes stop protocol matching until retirement; raw input
