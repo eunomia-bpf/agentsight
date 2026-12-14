@@ -50,6 +50,31 @@ Before running the binary in a sensitive environment, compare its SHA-256
 digest with the digest shown for that asset on the GitHub Release page. Ensure
 `~/.local/bin` is in `PATH`, or keep using the absolute path.
 
+### Install a .deb or .rpm package
+
+Newer GitHub Releases also carry Debian/Ubuntu and RPM packages for x86-64
+and ARM64, built from the same release binaries. They install `agentsight` and
+`agentpprof` into `/usr/bin` together with Bash, Zsh and Fish completions, and
+need glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35, RHEL 9 or later).
+They are not in an APT or RPM repository yet, so upgrades are manual: download
+the package for the next release and install it the same way.
+
+```bash
+version=1.0.36   # the release you want, without the leading v
+# Debian / Ubuntu (amd64 or arm64)
+arch="$(dpkg --print-architecture)"
+curl -fLO "https://github.com/eunomia-bpf/agentsight/releases/download/v${version}/agentsight_${version}-1_${arch}.deb"
+sudo apt install "./agentsight_${version}-1_${arch}.deb"
+
+# Fedora / RHEL (x86_64 or aarch64)
+curl -fLO "https://github.com/eunomia-bpf/agentsight/releases/download/v${version}/agentsight-${version}-1.$(uname -m).rpm"
+sudo dnf install "./agentsight-${version}-1.$(uname -m).rpm"
+```
+
+Each package has a `.sha256` file next to it on the release page. The packages
+are built by `script/release/build_linux_packages.sh` from
+`packaging/nfpm/agentsight.yaml`.
+
 ### Install shell completions
 
 AgentSight can generate completion scripts for Bash, Elvish, Fish, PowerShell,
