@@ -343,6 +343,7 @@ All events follow a common base schema with event-specific fields:
 - `ppid`: Parent process ID (int32)
 - `filename`: Executable path (string, EXEC events only)
 - `exit_code`: Process exit code (uint32, EXIT events only)
+- `exit_signal`: Signal that ended the process (uint32, EXIT events only, present only when a signal ended it; `exit_code` is then 0)
 - `duration_ms`: Process lifetime in milliseconds (uint64, EXIT events only)
 
 **File Open Event Fields:**

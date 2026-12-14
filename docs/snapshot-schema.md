@@ -131,6 +131,7 @@ Demo fixture sandbox metadata is mocked.
 | `argv` | array of strings | No | **Yes; may include user data, paths, tokens, or secrets.** |
 | `cwd` | string | Yes | Yes; may expose user names and filesystem layout. |
 | `exit_code` | integer | Yes | No. |
+| `exit_signal` | integer | Yes | No. Signal that ended the process; null for a normal exit. |
 | `status` | string | Yes | No. |
 | `view_source` | string | No | No. |
 | `confidence` | number | Yes | No. |

@@ -143,6 +143,48 @@ Tool rows from the same recording are exported too:
 The view's synthetic per-call conversation id is used only to find the call and
 is never exported as `gen_ai.conversation.id`.
 
+### Agent invocations
+
+A call whose request carries an agent session id (for example Claude Code's
+`metadata.user_id` session) is grouped under an `invoke_agent {name}` INTERNAL
+span, one per session and agent process:
+
+- The `chat` spans of that session name the agent span as their parent, in the
+  session's trace. Calls without a session id keep exporting as before, with no
+  agent span.
+- When the recording includes process events (`record`, or `debug trace
+  --process`), an agent process started below another agent's process (for
+  example Claude Code running `codex exec` through a shell) is a child of that
+  agent's span, in the parent agent's trace.
+- The span is exported when the agent process exits. It starts at the agent's
+  first call and ends at the exit. A non-zero exit code marks it ERROR; zero
+  marks it OK. A process ended by a signal is ERROR too, with the signal in
+  `error.type` (`SIGINT`, `SIGTERM`, `SIGKILL`, ...), whatever its exit code.
+  Agents still running when the recording stops are exported best effort on
+  shutdown, ending at their last call, with an unset status.
+- The span carries no `gen_ai.usage.*`. Token usage stays on each `chat` span,
+  so a rollup that sums `chat` spans counts every call once, nested agents
+  included.
+
+| Attribute | Source |
+|-----------|--------|
+| `gen_ai.operation.name` | `invoke_agent` |
+| `gen_ai.agent.name` | process name of the agent's first call |
+| `agentsight.session.id` | agent session id from the request |
+| `gen_ai.provider.name` | provider of the agent's first call |
+| `process.pid` | agent process |
+| `process.exit.code` | exit code, when the exit was observed and no signal ended it |
+| `agentsight.process.exit.signal` | number of the signal that ended the process (Linux) |
+| `error.type` | signal name, when a signal ended the process |
+
+Sub-agents that run inside the same process and share the parent's session id
+(such as Claude Code's Task sub-agents) are part of that one invocation: the
+captured traffic carries nothing that separates them. A cancelled agent shows
+as a span that a signal ended: `SIGINT` for Ctrl-C, `SIGTERM` or `SIGHUP` for a
+supervisor or a closed terminal. An agent that catches the signal and exits
+with its own status (many CLIs exit 130 after Ctrl-C) is reported by that exit
+code instead, since the process probe sees only how the process ended.
+
 ## How it works
 
 ```
@@ -161,7 +203,8 @@ JSON still emit a span with the request attributes and HTTP status.
 
 - OTLP/**HTTP** only (the standard collector receiver). For a remote collector
   behind TLS, run a local collector and let it forward upstream.
-- Agent, workflow and plan spans (`invoke_agent`, `invoke_workflow`, `plan`)
-  are not emitted yet; AgentSight-specific provenance stays in AgentSight rows.
+- Workflow and plan spans (`invoke_workflow`, `plan`) are not emitted: the
+  capture has no workflow or plan lifecycle to map them from yet.
+  AgentSight-specific provenance stays in AgentSight rows.
 - The GenAI conventions are still experimental; attribute names track the
   current spec.

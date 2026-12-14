@@ -24,8 +24,18 @@
 //! before the call row itself, so rows that belong to a call are held until the
 //! call is exported and then share its trace, with the chat span as parent.
 //!
+//! Calls that carry an agent session id are grouped under one
+//! `invoke_agent {name}` INTERNAL span per session and agent process: its chat
+//! spans name it as parent, and an agent process started below another agent's
+//! process becomes a child of that agent's span in the same trace. The span is
+//! exported when the agent process exits (failure from a non-zero exit code
+//! or a terminating signal),
+//! or, best effort, when the exporter is dropped. It carries no
+//! `gen_ai.usage.*`: usage stays on the chat spans, so a rollup that sums chat
+//! spans counts each call once.
+//!
 use crate::analyzers::{AnalyzerError, RedactionMode, redact_json_value};
-use crate::model::{LlmCallRow, ToolCallRow, ViewResult, ViewSink};
+use crate::model::{LlmCallRow, ProcessNodeRow, ToolCallRow, ViewResult, ViewSink};
 use crate::view::llm::provider_from_host;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -41,6 +51,29 @@ const DEFAULT_OTLP_ENDPOINT: &str = "http://localhost:4318";
 /// Calls whose tool rows are held while waiting for the call row. A call that
 /// never completes would otherwise keep its rows forever.
 const MAX_PENDING_TOOL_CALLS: usize = 1024;
+
+/// Agents whose `invoke_agent` span is still open. The oldest is exported (and
+/// forgotten) when more are open, so a recording that never sees its agents
+/// exit stays bounded.
+const MAX_OPEN_AGENTS: usize = 1024;
+
+/// Processes remembered to find the agent a new agent process runs under.
+const MAX_PROCESSES: usize = 65_536;
+
+/// An agent invocation: one agent session in one process, open until that
+/// process exits.
+#[derive(Clone, Debug)]
+struct AgentSpan {
+    session_id: String,
+    pid: Option<u32>,
+    name: String,
+    provider: Option<String>,
+    trace_id: String,
+    span_id: String,
+    parent_span_id: Option<String>,
+    start_ms: u64,
+    end_ms: u64,
+}
 
 #[derive(Clone, Default)]
 struct SpanInput {
@@ -85,6 +118,16 @@ pub struct OtelExporter {
     pending_tools: HashMap<String, Vec<ToolCallRow>>,
     /// Call ids in `pending_tools`, oldest first, to bound the buffer.
     pending_order: VecDeque<String>,
+    /// Open agent invocations keyed by session id.
+    agents: HashMap<String, AgentSpan>,
+    /// Session ids in `agents`, oldest first, to bound the map.
+    agent_order: VecDeque<String>,
+    /// Parent pid and process name of each process seen in the recording.
+    processes: HashMap<u32, (Option<u32>, Option<String>)>,
+    process_order: VecDeque<u32>,
+    /// Payloads exported by tests, instead of posting them.
+    #[cfg(test)]
+    sent: std::cell::RefCell<Vec<Value>>,
     client: Arc<Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>>,
 }
 
@@ -115,6 +158,12 @@ impl OtelExporter {
             fallback_trace_id: new_trace_id(),
             pending_tools: HashMap::new(),
             pending_order: VecDeque::new(),
+            agents: HashMap::new(),
+            agent_order: VecDeque::new(),
+            processes: HashMap::new(),
+            process_order: VecDeque::new(),
+            #[cfg(test)]
+            sent: Default::default(),
             client: Arc::new(Client::builder(TokioExecutor::new()).build_http()),
         }
     }
@@ -169,7 +218,131 @@ impl OtelExporter {
         rows
     }
 
+    /// The open agent for a call's session, created on the call that first
+    /// shows it. A new agent whose process descends from another open agent's
+    /// process joins that agent's trace as its child.
+    fn agent_for(&mut self, call: &LlmCallRow, conversation_id: Option<&str>) -> Option<String> {
+        let session_id = call.session_id.as_deref().filter(|id| !id.is_empty())?;
+        if let Some(agent) = self.agents.get_mut(session_id) {
+            agent.start_ms = agent.start_ms.min(call.start_timestamp_ms);
+            agent.end_ms = agent
+                .end_ms
+                .max(call.end_timestamp_ms.unwrap_or(call.start_timestamp_ms));
+            return Some(session_id.to_string());
+        }
+        let parent = call.pid.and_then(|pid| self.parent_agent(pid, session_id));
+        let (trace_id, parent_span_id) = match parent {
+            Some((trace_id, span_id)) => {
+                // Calls of the nested agent go to the parent's trace, unless an
+                // explicit conversation id already names another trace.
+                self.trace_ids
+                    .entry(format!("session:{session_id}"))
+                    .or_insert_with(|| trace_id.clone());
+                (trace_id, Some(span_id))
+            }
+            None => (self.trace_id_for(conversation_id, Some(session_id)), None),
+        };
+        let agent = AgentSpan {
+            session_id: session_id.to_string(),
+            pid: call.pid,
+            // The call's comm is the thread that wrote the TLS record (Claude
+            // Code's is "HTTP Client"), so prefer the process name.
+            name: call
+                .pid
+                .and_then(|pid| self.processes.get(&pid))
+                .and_then(|(_, comm)| comm.clone())
+                .or_else(|| call.comm.clone())
+                .filter(|comm| !comm.is_empty())
+                .unwrap_or_else(|| "agent".to_string()),
+            provider: call.provider.clone(),
+            trace_id,
+            span_id: new_span_id(),
+            parent_span_id,
+            start_ms: call.start_timestamp_ms,
+            end_ms: call.end_timestamp_ms.unwrap_or(call.start_timestamp_ms),
+        };
+        self.agents.insert(session_id.to_string(), agent);
+        self.agent_order.push_back(session_id.to_string());
+        while self.agent_order.len() > MAX_OPEN_AGENTS {
+            if let Some(oldest) = self.agent_order.pop_front()
+                && let Some(agent) = self.agents.remove(&oldest)
+            {
+                self.export(otlp_request(
+                    &self.service_name,
+                    vec![invoke_agent_span(&agent, None)],
+                ));
+            }
+        }
+        Some(session_id.to_string())
+    }
+
+    /// The trace and span of the nearest open agent, of another session, whose
+    /// process is an ancestor of `pid`.
+    fn parent_agent(&self, pid: u32, session_id: &str) -> Option<(String, String)> {
+        let mut current = pid;
+        for _ in 0..64 {
+            let parent = self.processes.get(&current)?.0?;
+            if parent == current || parent == 0 {
+                return None;
+            }
+            if let Some(agent) = self
+                .agents
+                .values()
+                .find(|agent| agent.pid == Some(parent) && agent.session_id != session_id)
+            {
+                return Some((agent.trace_id.clone(), agent.span_id.clone()));
+            }
+            current = parent;
+        }
+        None
+    }
+
+    fn remember_process(&mut self, row: &ProcessNodeRow) {
+        let comm = row.comm.clone().filter(|comm| !comm.is_empty());
+        match self.processes.get_mut(&row.pid) {
+            Some(known) => {
+                known.0 = row.ppid.or(known.0);
+                known.1 = comm.or(known.1.take());
+            }
+            None => {
+                self.processes.insert(row.pid, (row.ppid, comm));
+                self.process_order.push_back(row.pid);
+            }
+        }
+        while self.process_order.len() > MAX_PROCESSES {
+            if let Some(oldest) = self.process_order.pop_front() {
+                self.processes.remove(&oldest);
+            }
+        }
+    }
+
+    /// Export and forget every open agent running in `pid`.
+    fn finish_agents(&mut self, pid: u32, end_ms: u64, exit: AgentExit) {
+        let sessions: Vec<String> = self
+            .agents
+            .values()
+            .filter(|agent| agent.pid == Some(pid))
+            .map(|agent| agent.session_id.clone())
+            .collect();
+        for session_id in sessions {
+            if let Some(mut agent) = self.agents.remove(&session_id) {
+                self.agent_order.retain(|id| id != &session_id);
+                agent.end_ms = agent.end_ms.max(end_ms);
+                self.export(otlp_request(
+                    &self.service_name,
+                    vec![invoke_agent_span(&agent, Some(exit))],
+                ));
+            }
+        }
+    }
+
     fn export(&self, payload: Value) {
+        #[cfg(test)]
+        {
+            self.sent.borrow_mut().push(payload);
+            return;
+        }
+        #[allow(unreachable_code)]
         let client = self.client.clone();
         let url = self.traces_url.clone();
         tokio::spawn(async move {
@@ -272,6 +445,89 @@ fn execute_tool_span(
         span["parentSpanId"] = json!(parent);
     }
     Some(span)
+}
+
+/// An agent invocation as an `invoke_agent {name}` INTERNAL span. `exit` is
+/// `Some` when the agent's process exit was seen: a non-zero exit code marks
+/// the span ERROR, zero marks it OK. Without an exit the status stays unset.
+/// Usage is never aggregated onto this span.
+/// How an agent's process ended, as the process probe reported it.
+#[derive(Debug, Clone, Copy)]
+struct AgentExit {
+    code: Option<i32>,
+    signal: Option<i32>,
+}
+
+/// Name of a signal that commonly ends an agent, for `error.type`.
+fn signal_name(signal: i32) -> Option<&'static str> {
+    Some(match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        _ => return None,
+    })
+}
+
+fn invoke_agent_span(agent: &AgentSpan, exit: Option<AgentExit>) -> Value {
+    let mut attributes = vec![
+        attr_str("gen_ai.operation.name", "invoke_agent"),
+        attr_str("gen_ai.agent.name", &agent.name),
+        attr_str("agentsight.session.id", &agent.session_id),
+    ];
+    if let Some(provider) = &agent.provider {
+        attributes.push(attr_str("gen_ai.provider.name", provider));
+    }
+    if let Some(pid) = agent.pid {
+        attributes.push(attr_int("process.pid", pid as i64));
+    }
+    let status = match exit {
+        Some(AgentExit {
+            signal: Some(signal),
+            ..
+        }) => {
+            // Killed by a signal: interrupted or cancelled (SIGINT, SIGTERM,
+            // SIGHUP), or crashed. The exit code is meaningless here.
+            let name = signal_name(signal)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("signal {signal}"));
+            attributes.push(attr_int("agentsight.process.exit.signal", signal as i64));
+            attributes.push(attr_str("error.type", &name));
+            json!({ "code": 2, "message": format!("killed by {name}") })
+        }
+        Some(AgentExit {
+            code: Some(code), ..
+        }) if code != 0 => {
+            attributes.push(attr_int("process.exit.code", code as i64));
+            json!({ "code": 2, "message": format!("exit code {code}") })
+        }
+        Some(AgentExit {
+            code: Some(code), ..
+        }) => {
+            attributes.push(attr_int("process.exit.code", code as i64));
+            json!({ "code": 1 })
+        }
+        Some(AgentExit { code: None, .. }) => json!({ "code": 1 }),
+        None => json!({ "code": 0 }),
+    };
+    let mut span = json!({
+        "traceId": agent.trace_id,
+        "spanId": agent.span_id,
+        "name": format!("invoke_agent {}", agent.name),
+        "kind": 1, // SPAN_KIND_INTERNAL
+        "startTimeUnixNano": ((agent.start_ms as u128) * 1_000_000).to_string(),
+        "endTimeUnixNano": ((agent.end_ms as u128) * 1_000_000).to_string(),
+        "attributes": attributes,
+        "status": status,
+    });
+    if let Some(parent) = &agent.parent_span_id {
+        span["parentSpanId"] = json!(parent);
+    }
+    span
 }
 
 /// Wrap spans in an OTLP/HTTP JSON `ExportTraceServiceRequest`.
@@ -600,6 +856,7 @@ impl ViewSink for OtelExporter {
             return Ok(());
         };
         let span_input = SpanInput::from_call(call, self.capture_content, self.redaction_mode);
+        let agent = self.agent_for(call, span_input.conversation_id.as_deref());
         let trace_id = self.trace_id_for(
             span_input.conversation_id.as_deref(),
             call.session_id.as_deref(),
@@ -616,6 +873,12 @@ impl ViewSink for OtelExporter {
             self.capture_content,
             self.redaction_mode,
         );
+        if let Some(agent) = agent.and_then(|id| self.agents.get(&id))
+            && agent.trace_id == trace_id
+        {
+            payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["parentSpanId"] =
+                json!(agent.span_id);
+        }
         let tools = self.take_tools(&call.id);
         attach_tools(
             &mut payload,
@@ -624,6 +887,20 @@ impl ViewSink for OtelExporter {
             self.redaction_mode,
         );
         self.export(payload);
+        Ok(())
+    }
+
+    fn process_node(&mut self, row: &ProcessNodeRow) -> ViewResult<()> {
+        if row.end_timestamp_ms.is_none() {
+            self.remember_process(row);
+        }
+        if let Some(end_ms) = row.end_timestamp_ms {
+            let exit = AgentExit {
+                code: row.exit_code,
+                signal: row.exit_signal,
+            };
+            self.finish_agents(row.pid, end_ms, exit);
+        }
         Ok(())
     }
 
@@ -645,6 +922,23 @@ impl ViewSink for OtelExporter {
             self.export(otlp_request(&self.service_name, vec![span]));
         }
         Ok(())
+    }
+}
+
+impl Drop for OtelExporter {
+    /// Best effort: agents still running when the recording stops are exported
+    /// with their last observed activity as end time and an unset status.
+    fn drop(&mut self) {
+        if self.agents.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let spans: Vec<Value> = self
+            .agent_order
+            .iter()
+            .filter_map(|id| self.agents.get(id))
+            .map(|agent| invoke_agent_span(agent, None))
+            .collect();
+        self.export(otlp_request(&self.service_name, spans));
     }
 }
 
@@ -1259,5 +1553,255 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    fn process(
+        pid: u32,
+        ppid: u32,
+        comm: Option<&str>,
+        end: Option<u64>,
+        exit_code: Option<i32>,
+    ) -> ProcessNodeRow {
+        ProcessNodeRow {
+            sandbox_id: None,
+            id: format!("process-{pid}"),
+            pid,
+            ppid: Some(ppid),
+            root_pid: None,
+            start_timestamp_ms: end.is_none().then_some(1),
+            end_timestamp_ms: end,
+            comm: comm.map(str::to_string),
+            command: None,
+            argv: Vec::new(),
+            cwd: None,
+            exit_code,
+            exit_signal: None,
+            status: None,
+            view_source: "view".to_string(),
+            confidence: None,
+        }
+    }
+
+    fn agent_call(id: &str, session: Option<&str>, pid: u32, comm: &str, start: u64) -> LlmCallRow {
+        let mut call = completed_call(id, session, None, json!({ "model": "model" }));
+        call.pid = Some(pid);
+        call.comm = Some(comm.to_string());
+        call.start_timestamp_ms = start;
+        call.end_timestamp_ms = Some(start + 5);
+        call.response = json!({ "usage": { "input_tokens": 7, "output_tokens": 3 } });
+        call
+    }
+
+    /// Every span the exporter sent, in order.
+    fn sent_spans(exporter: &OtelExporter) -> Vec<Value> {
+        exporter
+            .sent
+            .borrow()
+            .iter()
+            .flat_map(|payload| {
+                payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    fn spans_named<'a>(spans: &'a [Value], prefix: &str) -> Vec<&'a Value> {
+        spans
+            .iter()
+            .filter(|span| span["name"].as_str().unwrap().starts_with(prefix))
+            .collect()
+    }
+
+    #[test]
+    fn nested_agents_become_invoke_agent_parent_and_child() {
+        let mut exporter = OtelExporter::new(Some("http://127.0.0.1:1".to_string()), false);
+        // claude (100) -> sh (150) -> codex (200)
+        exporter
+            .process_node(&process(100, 1, Some("claude"), None, None))
+            .unwrap();
+        exporter
+            .process_node(&process(150, 100, Some("sh"), None, None))
+            .unwrap();
+        exporter
+            .process_node(&process(200, 150, Some("codex"), None, None))
+            .unwrap();
+
+        exporter
+            .llm_call(&agent_call("p1", Some("parent"), 100, "HTTP Client", 10))
+            .unwrap();
+        exporter
+            .llm_call(&agent_call("c1", Some("child"), 200, "codex", 20))
+            .unwrap();
+        // A second batch for each agent, after other spans went out.
+        exporter
+            .llm_call(&agent_call("c2", Some("child"), 200, "codex", 40))
+            .unwrap();
+        exporter
+            .llm_call(&agent_call("p2", Some("parent"), 100, "claude", 60))
+            .unwrap();
+        // Nothing is exported for an agent before its process exits.
+        assert!(spans_named(&sent_spans(&exporter), "invoke_agent").is_empty());
+
+        exporter
+            .process_node(&process(200, 150, None, Some(50), Some(1)))
+            .unwrap();
+        exporter
+            .process_node(&process(100, 1, None, Some(90), Some(0)))
+            .unwrap();
+
+        let spans = sent_spans(&exporter);
+        let agents = spans_named(&spans, "invoke_agent");
+        assert_eq!(agents.len(), 2);
+        let child = agents[0];
+        let parent = agents[1];
+        assert_eq!(child["name"], "invoke_agent codex");
+        assert_eq!(parent["name"], "invoke_agent claude");
+        assert_eq!(child["kind"], 1);
+
+        // One trace; the child agent is a child of the parent agent.
+        assert_eq!(child["traceId"], parent["traceId"]);
+        assert_eq!(child["parentSpanId"], parent["spanId"]);
+        assert!(parent.get("parentSpanId").is_none());
+
+        // Each agent spans its own calls and ends at its process exit.
+        assert_eq!(child["startTimeUnixNano"], "20000000");
+        assert_eq!(child["endTimeUnixNano"], "50000000");
+        assert_eq!(parent["startTimeUnixNano"], "10000000");
+        assert_eq!(parent["endTimeUnixNano"], "90000000");
+
+        // Exit status: non-zero is ERROR, zero is OK.
+        assert_eq!(child["status"]["code"], 2);
+        assert_eq!(
+            attr(&child["attributes"], "process.exit.code").unwrap()["intValue"],
+            "1"
+        );
+        assert_eq!(parent["status"]["code"], 1);
+
+        assert_eq!(
+            attr(&parent["attributes"], "gen_ai.operation.name").unwrap()["stringValue"],
+            "invoke_agent"
+        );
+        assert_eq!(
+            attr(&child["attributes"], "agentsight.session.id").unwrap()["stringValue"],
+            "child"
+        );
+        // Usage stays on the chat spans; nothing is rolled up onto agents.
+        for agent in &agents {
+            let keys: Vec<&str> = agent["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["key"].as_str().unwrap())
+                .collect();
+            assert!(
+                keys.iter().all(|key| !key.starts_with("gen_ai.usage.")),
+                "{keys:?}"
+            );
+        }
+
+        // Chat spans name their own agent as parent, across batches, in its trace.
+        let chats = spans_named(&spans, "chat");
+        assert_eq!(chats.len(), 4);
+        for chat in &chats {
+            assert_eq!(chat["traceId"], parent["traceId"]);
+            assert!(attr(&chat["attributes"], "gen_ai.usage.input_tokens").is_some());
+        }
+        assert_eq!(chats[0]["parentSpanId"], parent["spanId"]);
+        assert_eq!(chats[1]["parentSpanId"], child["spanId"]);
+        assert_eq!(chats[2]["parentSpanId"], child["spanId"]);
+        assert_eq!(chats[3]["parentSpanId"], parent["spanId"]);
+    }
+
+    #[test]
+    fn calls_without_a_session_have_no_agent_span() {
+        let mut exporter = OtelExporter::new(Some("http://127.0.0.1:1".to_string()), false);
+        exporter
+            .llm_call(&agent_call("x1", None, 100, "python", 10))
+            .unwrap();
+        exporter
+            .process_node(&process(100, 1, None, Some(20), Some(0)))
+            .unwrap();
+        let spans = sent_spans(&exporter);
+        assert!(spans_named(&spans, "invoke_agent").is_empty());
+        assert!(spans_named(&spans, "chat")[0].get("parentSpanId").is_none());
+    }
+
+    #[test]
+    fn a_session_after_its_agent_exited_is_a_new_invocation() {
+        let mut exporter = OtelExporter::new(Some("http://127.0.0.1:1".to_string()), false);
+        exporter
+            .llm_call(&agent_call("a1", Some("s"), 100, "claude", 10))
+            .unwrap();
+        exporter
+            .process_node(&process(100, 1, None, Some(20), Some(0)))
+            .unwrap();
+        exporter
+            .llm_call(&agent_call("a2", Some("s"), 300, "claude", 30))
+            .unwrap();
+        exporter
+            .process_node(&process(300, 1, None, Some(40), None))
+            .unwrap();
+        let spans = sent_spans(&exporter);
+        let agents = spans_named(&spans, "invoke_agent");
+        assert_eq!(agents.len(), 2);
+        assert_ne!(agents[0]["spanId"], agents[1]["spanId"]);
+        // Same session, same trace.
+        assert_eq!(agents[0]["traceId"], agents[1]["traceId"]);
+        // An exit without a code is not a failure.
+        assert_eq!(agents[1]["status"]["code"], 1);
+    }
+
+    #[test]
+    fn an_agent_killed_by_a_signal_is_an_error() {
+        let mut exporter = OtelExporter::new(Some("http://127.0.0.1:1".to_string()), false);
+        exporter
+            .llm_call(&agent_call("a1", Some("s"), 100, "claude", 10))
+            .unwrap();
+        // A signal exit reports exit code 0 from the probe.
+        let mut killed = process(100, 1, None, Some(20), Some(0));
+        killed.exit_signal = Some(2);
+        exporter.process_node(&killed).unwrap();
+        let spans = sent_spans(&exporter);
+        let agents = spans_named(&spans, "invoke_agent");
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0]["status"]["code"], 2);
+        assert_eq!(agents[0]["status"]["message"], "killed by SIGINT");
+        assert_eq!(
+            attr(&agents[0]["attributes"], "error.type").unwrap()["stringValue"],
+            "SIGINT"
+        );
+        assert_eq!(
+            attr(&agents[0]["attributes"], "agentsight.process.exit.signal").unwrap()["intValue"],
+            "2"
+        );
+        assert!(attr(&agents[0]["attributes"], "process.exit.code").is_none());
+    }
+
+    #[test]
+    fn open_agents_are_bounded() {
+        let mut exporter = OtelExporter::new(Some("http://127.0.0.1:1".to_string()), false);
+        for i in 0..=MAX_OPEN_AGENTS {
+            exporter
+                .llm_call(&agent_call(
+                    &format!("c{i}"),
+                    Some(&format!("s{i}")),
+                    10,
+                    "agent",
+                    1,
+                ))
+                .unwrap();
+        }
+        assert_eq!(exporter.agents.len(), MAX_OPEN_AGENTS);
+        let spans = sent_spans(&exporter);
+        let agents = spans_named(&spans, "invoke_agent");
+        assert_eq!(agents.len(), 1);
+        assert_eq!(
+            attr(&agents[0]["attributes"], "agentsight.session.id").unwrap()["stringValue"],
+            "s0"
+        );
+        // Evicted without an exit: status unset.
+        assert_eq!(agents[0]["status"]["code"], 0);
     }
 }

@@ -1009,11 +1009,23 @@ fn process_audit_status(action: &str, attributes: &Value) -> &'static str {
     if action != "exit" {
         return "observed";
     }
+    if exit_signal(attributes).is_some() {
+        return "failure";
+    }
     match attributes.get("exit_code").and_then(Value::as_i64) {
         Some(0) => "success",
         Some(_) => "failure",
         None => "observed",
     }
+}
+
+/// The signal that ended a process, from a Linux process exit event.
+fn exit_signal(attributes: &Value) -> Option<i32> {
+    attributes
+        .get("exit_signal")
+        .and_then(Value::as_i64)
+        .filter(|signal| *signal > 0)
+        .map(|signal| signal as i32)
 }
 
 fn process_node_from_event(
@@ -1048,6 +1060,9 @@ fn process_node_from_event(
             .then(|| event.attributes.get("exit_code").and_then(Value::as_i64))
             .flatten()
             .map(|value| value as i32),
+        exit_signal: (action == "exit")
+            .then(|| exit_signal(&event.attributes))
+            .flatten(),
         status: Some(status),
         view_source: "view".to_string(),
         confidence: event.confidence,
@@ -1357,6 +1372,40 @@ mod tests {
             })
             .map(|row| row.id)
             .expect("process node update")
+    }
+
+    #[test]
+    fn a_signal_exit_is_a_failure_and_keeps_its_signal() {
+        let mut view = MaterializedView::new();
+        for (timestamp, data) in [
+            (
+                1_000,
+                json!({"event": "EXEC", "filename": "/usr/bin/claude"}),
+            ),
+            (
+                2_000,
+                json!({"event": "EXIT", "exit_code": 0, "exit_signal": 2}),
+            ),
+        ] {
+            let event = Event::new_with_timestamp(
+                timestamp,
+                "process".to_string(),
+                42,
+                "claude".to_string(),
+                data,
+            );
+            view.ingest_event(&event).expect("ingest process event");
+        }
+        let node = view
+            .export_snapshot(crate::model::SnapshotOptions { audit_limit: 100 })
+            .process_nodes
+            .into_iter()
+            .find(|row| row.pid == 42)
+            .expect("process node");
+        assert_eq!(node.end_timestamp_ms, Some(2_000));
+        assert_eq!(node.exit_code, Some(0));
+        assert_eq!(node.exit_signal, Some(2));
+        assert_eq!(node.status.as_deref(), Some("failure"));
     }
 
     #[test]
