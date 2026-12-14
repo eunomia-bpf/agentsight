@@ -52,7 +52,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libelf1 libelf-dev zlib1g-dev libclang-dev \
-            make git clang llvm pkg-config build-essential
+            make git clang llvm pkg-config build-essential rpm
 
       - name: Build and test BPF programs
         run: |
@@ -107,6 +107,20 @@ jobs:
           cargo build --manifest-path collector/Cargo.toml --verbose
           cargo clippy --manifest-path collector/Cargo.toml --all-targets -- -D warnings
           cargo test --manifest-path collector/Cargo.toml --verbose
+
+      - name: Build and install Linux packages
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path ext/pprof/Cargo.toml
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' collector/Cargo.toml | head -n1)"
+          script/release/build_linux_packages.sh x86_64 \
+            collector/target/debug/agentsight ext/pprof/target/debug/agentpprof \
+            "$version" "$RUNNER_TEMP/linux-packages"
+          sudo dpkg -i "$RUNNER_TEMP/linux-packages/agentsight_${version}-1_amd64.deb"
+          /usr/bin/agentsight --version | grep -Fx "agentsight ${version}"
+          /usr/bin/agentpprof --version
+          sudo dpkg -r agentsight
+          test ! -e /usr/bin/agentsight
 
       - name: Validate npm package
         run: |
@@ -331,7 +345,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libelf1 libelf-dev zlib1g-dev libclang-dev \
-            make git clang llvm pkg-config build-essential
+            make git clang llvm pkg-config build-essential rpm
 
       - name: Build and smoke release binaries
         run: |
@@ -352,6 +366,12 @@ jobs:
             cp release-assets/agentsight-x86_64 release-assets/agentsight
             cp release-assets/agentpprof-x86_64 release-assets/agentpprof
           fi
+
+      - name: Build Linux packages
+        run: |
+          script/release/build_linux_packages.sh "${{ matrix.arch }}" \
+            collector/target/release/agentsight ext/pprof/target/release/agentpprof \
+            "${{ needs.release_prepare.outputs.version }}" release-assets
 
       - uses: actions/upload-artifact@v4
         with:
@@ -496,6 +516,10 @@ jobs:
           (cd release-assets && sha256sum -c agentsight-windows-x86_64.exe.sha256)
           cmp release-assets/agentsight release-assets/agentsight-x86_64
           cmp release-assets/agentpprof release-assets/agentpprof-x86_64
+          version="${{ needs.release_prepare.outputs.version }}"
+          (cd release-assets && sha256sum -c \
+            "agentsight_${version}-1_amd64.deb.sha256" "agentsight_${version}-1_arm64.deb.sha256" \
+            "agentsight-${version}-1.x86_64.rpm.sha256" "agentsight-${version}-1.aarch64.rpm.sha256")
 
       - uses: softprops/action-gh-release@v2
         with:
