@@ -3,7 +3,13 @@
 
 use crate::event::Event;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use uuid::Uuid;
+
+/// Rollback switch for connection-aware correlation (#208). Setting it to
+/// `0`, `false`, `off` or `no` makes every TLS event take the legacy
+/// per-(pid, tid) path, as if the capture carried no transport identity.
+pub const CORRELATION_V2_ENV: &str = "AGENTSIGHT_CORRELATION_V2";
 
 const CONNECTION_IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 const CONNECTION_SWEEP_INTERVAL_MS: u64 = 30 * 1_000;
@@ -44,6 +50,7 @@ pub(crate) struct ConnectionRegistry {
     next_connection: u64,
     retired: Vec<(ConnectionIdentity, &'static str)>,
     last_sweep_ms: u64,
+    connection_aware: bool,
 }
 
 impl Default for ConnectionRegistry {
@@ -55,13 +62,27 @@ impl Default for ConnectionRegistry {
             next_connection: 0,
             retired: Vec::new(),
             last_sweep_ms: 0,
+            connection_aware: correlation_v2_enabled(),
         }
     }
 }
 
 impl ConnectionRegistry {
+    #[cfg(test)]
+    pub(crate) fn set_connection_aware(&mut self, enabled: bool) {
+        self.connection_aware = enabled;
+    }
+
+    fn key(&self, event: &Event) -> Option<TransportKey> {
+        if self.connection_aware {
+            transport_key(event)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn resolve(&mut self, event: &Event) -> ConnectionIdentity {
-        let Some(key) = transport_key(event) else {
+        let Some(key) = self.key(event) else {
             let tid = event
                 .data
                 .get("tid")
@@ -145,7 +166,7 @@ impl ConnectionRegistry {
     }
 
     pub(crate) fn close(&mut self, event: &Event) -> Option<ConnectionIdentity> {
-        let key = transport_key(event)?;
+        let key = self.key(event)?;
         if self.active.contains_key(&key) {
             self.retire(&key)
         } else {
@@ -185,6 +206,31 @@ impl ConnectionRegistry {
         }
         identity
     }
+}
+
+/// Whether connection-aware correlation is on for this process, read once
+/// from [`CORRELATION_V2_ENV`]. It is on unless the variable disables it.
+pub(crate) fn correlation_v2_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = correlation_v2_setting(std::env::var(CORRELATION_V2_ENV).ok().as_deref());
+        if !enabled {
+            log::warn!(
+                "{CORRELATION_V2_ENV} disables connection-aware HTTP correlation; \
+                 TLS events are matched per (pid, tid) as legacy evidence"
+            );
+        }
+        enabled
+    })
+}
+
+fn correlation_v2_setting(value: Option<&str>) -> bool {
+    !matches!(
+        value
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 #[cfg(test)]
@@ -254,6 +300,30 @@ mod tests {
                 "tls_library": "openssl"
             }),
         )
+    }
+
+    #[test]
+    fn rollback_switch_values() {
+        assert!(correlation_v2_setting(None));
+        assert!(correlation_v2_setting(Some("1")));
+        assert!(correlation_v2_setting(Some("")));
+        assert!(correlation_v2_setting(Some("true")));
+        for off in ["0", "false", "OFF", " no "] {
+            assert!(!correlation_v2_setting(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_registry_resolves_every_event_per_thread() {
+        let mut registry = ConnectionRegistry::default();
+        registry.set_connection_aware(false);
+        let first = registry.resolve(&event(1, 100, Some("0xa")));
+        let other_thread = registry.resolve(&event(2, 101, Some("0xa")));
+        assert!(!first.exact);
+        assert_eq!(first.id, "legacy-42-100");
+        assert_eq!(other_thread.id, "legacy-42-101");
+        assert!(registry.close(&event(3, 100, Some("0xa"))).is_none());
+        assert!(registry.active_identities().is_empty());
     }
 
     #[test]
