@@ -75,17 +75,20 @@ struct GuestClock {
 }
 
 impl GuestClock {
-    fn observe(&mut self, event: &Event, host_offset_ns: i128) {
+    /// Learn the shift from a `CLOCK_SYNC` record. Returns whether `event`
+    /// was one: `ProcessRunner` already stamps it with the host clock, so it
+    /// must not be rebased.
+    fn observe(&mut self, event: &Event, host_offset_ns: impl FnOnce() -> i128) -> bool {
         if event.data.get("event").and_then(|v| v.as_str()) != Some("CLOCK_SYNC") {
-            return;
+            return false;
         }
-        let (Some(mono), Some(wall)) = (
+        if let (Some(mono), Some(wall)) = (
             event.data.get("mono_ns").and_then(|v| v.as_u64()),
             event.data.get("wall_time_ns").and_then(|v| v.as_u64()),
-        ) else {
-            return;
-        };
-        self.shift_ns = Some(i128::from(wall) - i128::from(mono) - host_offset_ns);
+        ) {
+            self.shift_ns = Some(i128::from(wall) - i128::from(mono) - host_offset_ns());
+        }
+        true
     }
 
     fn rebase(&self, timestamp: u64) -> u64 {
@@ -136,8 +139,9 @@ impl Runner for LimaRunner {
         let stream = self.inner.run().await?;
         let mut clock = GuestClock::default();
         let stream = stream.map(move |mut event| {
-            clock.observe(&event, crate::time::monotonic_epoch_offset_ns());
-            event.timestamp = clock.rebase(event.timestamp);
+            if !clock.observe(&event, crate::time::monotonic_epoch_offset_ns) {
+                event.timestamp = clock.rebase(event.timestamp);
+            }
             event
         });
         AnalyzerProcessor::process_through_analyzers(Box::pin(stream), &mut self.analyzers).await
@@ -212,12 +216,15 @@ mod tests {
             1_000,
             serde_json::json!({"event": "CLOCK_SYNC", "mono_ns": 1_000, "wall_time_ns": 1_000_000}),
         );
-        clock.observe(&sync, 900_000);
+        assert!(clock.observe(&sync, || 900_000));
         // Guest mono 3_000 is wall 1_002_000, which is host mono 102_000.
         assert_eq!(clock.rebase(3_000), 102_000);
 
-        // Other records do not change the shift.
-        clock.observe(&event(4_000, serde_json::json!({"event": "EXEC"})), 0);
+        // Other records do not change the shift and are rebased by the caller.
+        assert!(!clock.observe(
+            &event(4_000, serde_json::json!({"event": "EXEC"})),
+            || unreachable!("host offset is only sampled for CLOCK_SYNC")
+        ));
         assert_eq!(clock.rebase(3_000), 102_000);
     }
 
@@ -238,6 +245,18 @@ mod tests {
         let prefix = vec!["sh".into(), "-c".into(), guest, "sh".into()];
         let mut runner = LimaRunner::with_prefix("/opt/agentsight/process", prefix);
         let events: Vec<Event> = runner.run().await.unwrap().collect().await;
+        // The CLOCK_SYNC diagnostic already carries a host timestamp; it is
+        // not shifted again.
+        let sync = events
+            .iter()
+            .find(|e| e.data["event"] == "CLOCK_SYNC")
+            .expect("CLOCK_SYNC event");
+        let host_now = i128::from(crate::runners::common::current_boot_time_ns());
+        assert!(
+            (host_now - i128::from(sync.timestamp)).abs() < 10_000_000_000,
+            "{} {host_now}",
+            sync.timestamp
+        );
         let exec = events
             .iter()
             .find(|e| e.data["event"] == "EXEC")
