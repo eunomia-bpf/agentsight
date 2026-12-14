@@ -247,7 +247,14 @@ int handle_exit(struct trace_event_raw_sched_process_template* ctx)
 	e->pid = pid;
 	e->ppid = BPF_CORE_READ(task, real_parent, tgid);
 	e->timestamp_ns = ts;
-	e->exit_code = (BPF_CORE_READ(task, exit_code) >> 8) & 0xff;
+	{
+		/* task->exit_code is the wait status: exit status in bits 8-15,
+		 * or the fatal signal in bits 0-6 when a signal ended the process. */
+		unsigned status = BPF_CORE_READ(task, exit_code);
+
+		e->exit_code = (status >> 8) & 0xff;
+		e->exit_signal = status & 0x7f;
+	}
 	bpf_get_current_comm(&e->comm, sizeof(e->comm));
 
 	{

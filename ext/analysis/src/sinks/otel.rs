@@ -28,7 +28,8 @@
 //! `invoke_agent {name}` INTERNAL span per session and agent process: its chat
 //! spans name it as parent, and an agent process started below another agent's
 //! process becomes a child of that agent's span in the same trace. The span is
-//! exported when the agent process exits (failure from a non-zero exit code),
+//! exported when the agent process exits (failure from a non-zero exit code
+//! or a terminating signal),
 //! or, best effort, when the exporter is dropped. It carries no
 //! `gen_ai.usage.*`: usage stays on the chat spans, so a rollup that sums chat
 //! spans counts each call once.
@@ -316,7 +317,7 @@ impl OtelExporter {
     }
 
     /// Export and forget every open agent running in `pid`.
-    fn finish_agents(&mut self, pid: u32, end_ms: u64, exit_code: Option<i32>) {
+    fn finish_agents(&mut self, pid: u32, end_ms: u64, exit: AgentExit) {
         let sessions: Vec<String> = self
             .agents
             .values()
@@ -329,7 +330,7 @@ impl OtelExporter {
                 agent.end_ms = agent.end_ms.max(end_ms);
                 self.export(otlp_request(
                     &self.service_name,
-                    vec![invoke_agent_span(&agent, Some(exit_code))],
+                    vec![invoke_agent_span(&agent, Some(exit))],
                 ));
             }
         }
@@ -450,7 +451,29 @@ fn execute_tool_span(
 /// `Some` when the agent's process exit was seen: a non-zero exit code marks
 /// the span ERROR, zero marks it OK. Without an exit the status stays unset.
 /// Usage is never aggregated onto this span.
-fn invoke_agent_span(agent: &AgentSpan, exit: Option<Option<i32>>) -> Value {
+/// How an agent's process ended, as the process probe reported it.
+#[derive(Debug, Clone, Copy)]
+struct AgentExit {
+    code: Option<i32>,
+    signal: Option<i32>,
+}
+
+/// Name of a signal that commonly ends an agent, for `error.type`.
+fn signal_name(signal: i32) -> Option<&'static str> {
+    Some(match signal {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        6 => "SIGABRT",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        15 => "SIGTERM",
+        _ => return None,
+    })
+}
+
+fn invoke_agent_span(agent: &AgentSpan, exit: Option<AgentExit>) -> Value {
     let mut attributes = vec![
         attr_str("gen_ai.operation.name", "invoke_agent"),
         attr_str("gen_ai.agent.name", &agent.name),
@@ -463,15 +486,32 @@ fn invoke_agent_span(agent: &AgentSpan, exit: Option<Option<i32>>) -> Value {
         attributes.push(attr_int("process.pid", pid as i64));
     }
     let status = match exit {
-        Some(Some(code)) if code != 0 => {
+        Some(AgentExit {
+            signal: Some(signal),
+            ..
+        }) => {
+            // Killed by a signal: interrupted or cancelled (SIGINT, SIGTERM,
+            // SIGHUP), or crashed. The exit code is meaningless here.
+            let name = signal_name(signal)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("signal {signal}"));
+            attributes.push(attr_int("agentsight.process.exit.signal", signal as i64));
+            attributes.push(attr_str("error.type", &name));
+            json!({ "code": 2, "message": format!("killed by {name}") })
+        }
+        Some(AgentExit {
+            code: Some(code), ..
+        }) if code != 0 => {
             attributes.push(attr_int("process.exit.code", code as i64));
             json!({ "code": 2, "message": format!("exit code {code}") })
         }
-        Some(Some(code)) => {
+        Some(AgentExit {
+            code: Some(code), ..
+        }) => {
             attributes.push(attr_int("process.exit.code", code as i64));
             json!({ "code": 1 })
         }
-        Some(None) => json!({ "code": 1 }),
+        Some(AgentExit { code: None, .. }) => json!({ "code": 1 }),
         None => json!({ "code": 0 }),
     };
     let mut span = json!({
@@ -855,7 +895,11 @@ impl ViewSink for OtelExporter {
             self.remember_process(row);
         }
         if let Some(end_ms) = row.end_timestamp_ms {
-            self.finish_agents(row.pid, end_ms, row.exit_code);
+            let exit = AgentExit {
+                code: row.exit_code,
+                signal: row.exit_signal,
+            };
+            self.finish_agents(row.pid, end_ms, exit);
         }
         Ok(())
     }
@@ -1531,6 +1575,7 @@ mod tests {
             argv: Vec::new(),
             cwd: None,
             exit_code,
+            exit_signal: None,
             status: None,
             view_source: "view".to_string(),
             confidence: None,
@@ -1706,6 +1751,32 @@ mod tests {
         assert_eq!(agents[0]["traceId"], agents[1]["traceId"]);
         // An exit without a code is not a failure.
         assert_eq!(agents[1]["status"]["code"], 1);
+    }
+
+    #[test]
+    fn an_agent_killed_by_a_signal_is_an_error() {
+        let mut exporter = OtelExporter::new(Some("http://127.0.0.1:1".to_string()), false);
+        exporter
+            .llm_call(&agent_call("a1", Some("s"), 100, "claude", 10))
+            .unwrap();
+        // A signal exit reports exit code 0 from the probe.
+        let mut killed = process(100, 1, None, Some(20), Some(0));
+        killed.exit_signal = Some(2);
+        exporter.process_node(&killed).unwrap();
+        let spans = sent_spans(&exporter);
+        let agents = spans_named(&spans, "invoke_agent");
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0]["status"]["code"], 2);
+        assert_eq!(agents[0]["status"]["message"], "killed by SIGINT");
+        assert_eq!(
+            attr(&agents[0]["attributes"], "error.type").unwrap()["stringValue"],
+            "SIGINT"
+        );
+        assert_eq!(
+            attr(&agents[0]["attributes"], "agentsight.process.exit.signal").unwrap()["intValue"],
+            "2"
+        );
+        assert!(attr(&agents[0]["attributes"], "process.exit.code").is_none());
     }
 
     #[test]

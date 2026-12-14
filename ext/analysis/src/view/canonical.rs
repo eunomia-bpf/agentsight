@@ -350,7 +350,10 @@ fn build_summary(
 
 fn process_exit_summary(data: &Value) -> Option<String> {
     let exit_code = data.get("exit_code").and_then(|v| v.as_i64())?;
-    let mut summary = format!("exit code {}", exit_code);
+    let mut summary = match data.get("exit_signal").and_then(|v| v.as_i64()) {
+        Some(signal) if signal > 0 => format!("killed by signal {}", signal),
+        _ => format!("exit code {}", exit_code),
+    };
     if let Some(duration_ms) = data.get("duration_ms").and_then(|v| v.as_u64()) {
         summary.push_str(&format!(" ({}ms)", duration_ms));
     }
@@ -378,6 +381,18 @@ fn extract_sse_model(data: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn process_exit_summary_names_a_terminating_signal() {
+        assert_eq!(
+            process_exit_summary(&json!({"exit_code": 0, "exit_signal": 9, "duration_ms": 5})),
+            Some("killed by signal 9 (5ms)".to_string())
+        );
+        assert_eq!(
+            process_exit_summary(&json!({"exit_code": 3})),
+            Some("exit code 3".to_string())
+        );
+    }
 
     #[test]
     fn normalizes_anthropic_llm_request() {

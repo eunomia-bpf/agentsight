@@ -370,6 +370,7 @@ impl MaterializedView {
         }
         if row.exit_code.is_some() {
             existing.exit_code = row.exit_code;
+            existing.exit_signal = row.exit_signal;
         }
         if row.status.is_some() {
             existing.status = row.status.clone();
@@ -865,6 +866,7 @@ mod tests {
             argv: Vec::new(),
             cwd: Some(cwd.to_string()),
             exit_code: None,
+            exit_signal: None,
             status: Some("observed".to_string()),
             view_source: "process".to_string(),
             confidence: Some(0.8),
@@ -1083,6 +1085,7 @@ mod tests {
             ],
             cwd: Some("/tmp".to_string()),
             exit_code: None,
+            exit_signal: None,
             status: Some("running".to_string()),
             view_source: "process".to_string(),
             confidence: Some(1.0),

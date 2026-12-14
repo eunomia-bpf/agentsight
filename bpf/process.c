@@ -872,6 +872,8 @@ static void print_exit_event(const struct event *e)
 	printf("\"pid\":%d,", e->pid);
 	printf("\"ppid\":%d", e->ppid);
 	printf(",\"exit_code\":%u", e->exit_code);
+	if (e->exit_signal)
+		printf(",\"exit_signal\":%u", e->exit_signal);
 	if (e->duration_ns)
 		printf(",\"duration_ms\":%llu", e->duration_ns / 1000000);
 

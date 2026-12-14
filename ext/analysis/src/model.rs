@@ -288,6 +288,9 @@ pub struct ProcessNodeRow {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
     pub exit_code: Option<i32>,
+    /// Signal that ended the process (Linux), `None` for a normal exit.
+    #[serde(default)]
+    pub exit_signal: Option<i32>,
     pub status: Option<String>,
     pub view_source: String,
     pub confidence: Option<f32>,
