@@ -20,6 +20,7 @@ pub(crate) use agentsight_capture::{
 };
 
 mod cli_db;
+mod cmd_archive;
 mod cmd_bind;
 mod cmd_debug;
 mod cmd_exec;
@@ -380,6 +381,36 @@ enum ReportCommands {
         #[arg(long, default_value_t = 10_000)]
         audit_limit: usize,
     },
+    /// Upload a completed capture database (and optionally its snapshot) to
+    /// S3 or an S3-compatible store, using the standard AWS credential chain
+    Archive {
+        /// SQLite database path (defaults to the latest agentsight-*.db)
+        #[arg(long)]
+        db: Option<String>,
+        /// Destination as s3://bucket/prefix
+        destination: String,
+        /// S3-compatible endpoint URL (default: AWS S3, or AWS_ENDPOINT_URL)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Bucket region (default: AWS_REGION / AWS_DEFAULT_REGION, else us-east-1)
+        #[arg(long)]
+        region: Option<String>,
+        /// Gzip each object before upload
+        #[arg(long)]
+        gzip: bool,
+        /// Server-side encryption to request
+        #[arg(long, value_enum)]
+        sse: Option<cmd_archive::SseArg>,
+        /// KMS key id or ARN for --sse aws:kms (default: the bucket's KMS key)
+        #[arg(long)]
+        sse_kms_key_id: Option<String>,
+        /// Also upload the JSON snapshot that `report export` writes
+        #[arg(long)]
+        snapshot: bool,
+        /// Maximum audit events to include in the snapshot
+        #[arg(long, default_value_t = 10_000)]
+        audit_limit: usize,
+    },
     /// Serve the web UI for a saved SQLite session or local agent sessions
     Serve {
         /// SQLite database path (defaults to latest agentsight-*.db, then local agent sessions)
@@ -562,6 +593,38 @@ async fn run_report(
                 output,
                 *audit_limit,
             )?;
+        }
+        Some(ReportCommands::Archive {
+            db: own,
+            destination,
+            endpoint,
+            region,
+            gzip,
+            sse,
+            sse_kms_key_id,
+            snapshot,
+            audit_limit,
+        }) => {
+            let db = own
+                .as_ref()
+                .or(db.as_ref())
+                .cloned()
+                .or_else(latest_session_db)
+                .ok_or(
+                    "no capture database found; pass --db <path> (see `agentsight report list`)",
+                )?;
+            cmd_archive::run_archive(cmd_archive::ArchiveOptions {
+                db,
+                destination: destination.clone(),
+                endpoint: endpoint.clone(),
+                region: region.clone(),
+                gzip: *gzip,
+                sse: *sse,
+                sse_kms_key_id: sse_kms_key_id.clone(),
+                snapshot: *snapshot,
+                audit_limit: *audit_limit,
+            })
+            .await?;
         }
         Some(ReportCommands::Serve {
             db: own,

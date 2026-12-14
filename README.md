@@ -175,6 +175,7 @@ agentsight report token --group-by dir       # token usage by session/process wo
 agentsight report audit --json               # process spawns, file opens, API calls
 agentsight report serve                      # open the web UI for the latest session in this directory
 agentsight report export -o snapshot.json    # export for web dashboard; see docs/snapshot-schema.md
+agentsight report archive s3://bucket/prefix --gzip  # upload the latest capture to S3; see docs/archive.md
 agentsight report --local                    # summarize native Claude/Codex/Gemini sessions
 ```
 
