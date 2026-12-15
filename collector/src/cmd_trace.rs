@@ -265,6 +265,9 @@ pub(crate) fn build_trace_agent_with_view(
         );
     }
 
+    // Reassemble stdio JSON-RPC lines before redaction, so a secret split
+    // across two read/write chunks is redacted in the whole message.
+    agent = agent.add_global_analyzer(Box::new(McpStdioAnalyzer::new()));
     if cfg.content_redaction != RedactionMode::Disabled {
         agent = agent.add_global_analyzer(Box::new(ContentRedactor::with_mode(
             cfg.content_redaction,
@@ -284,7 +287,6 @@ pub(crate) fn build_trace_agent_with_view(
                 .with_redaction(otel_config.redaction_mode),
         ));
     }
-    agent = agent.add_global_analyzer(Box::new(McpStdioAnalyzer::new()));
     agent = agent.add_global_analyzer(Box::new(materializer));
 
     Ok(agent)

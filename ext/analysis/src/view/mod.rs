@@ -48,7 +48,8 @@ pub struct MaterializedView {
     pending: HashMap<(u32, u64), VecDeque<PendingRequest>>,
     pending_by_exchange: HashMap<String, PendingRequest>,
     active_processes: HashMap<(u32, Option<u64>), String>,
-    pending_stdio_tools: HashMap<(u32, String), ToolCallRow>,
+    /// Open stdio `tools/call` requests keyed by (pid, request direction, JSON-RPC id).
+    pending_stdio_tools: HashMap<(u32, String, String), ToolCallRow>,
     counts: ViewCounts,
     start_timestamp_ms: Option<u64>,
     end_timestamp_ms: Option<u64>,

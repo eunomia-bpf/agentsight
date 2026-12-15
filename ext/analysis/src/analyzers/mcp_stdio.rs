@@ -96,6 +96,9 @@ impl McpStdioAnalyzer {
                 messages.push(enriched_event(&event, &line, value));
             }
         }
+        if buffer.is_empty() {
+            buffers.remove(&key);
+        }
 
         if messages.is_empty() {
             return vec![event];
@@ -272,6 +275,101 @@ mod tests {
         assert_eq!(rpc[1].data["rpc_id"], "1");
     }
 
+    fn stream_event(timestamp: u64, fd: u32, direction: &str, data: &str) -> Event {
+        let mut event = event(timestamp, data);
+        event.data["fd"] = json!(fd);
+        event.data["direction"] = json!(direction);
+        event
+    }
+
+    #[tokio::test]
+    async fn reassembles_interleaved_streams_independently() {
+        // A request arriving on stdin and a response leaving on stdout are
+        // split and interleaved; each stream keeps its own partial line.
+        let input = vec![
+            stream_event(1, 0, "READ", r#"{"jsonrpc":"2.0","id":3,"method":"#),
+            stream_event(2, 1, "WRITE", r#"{"jsonrpc":"2.0","id":2,"#),
+            stream_event(3, 0, "READ", "\"tools/list\"}\n"),
+            stream_event(4, 1, "WRITE", "\"result\":{}}\n"),
+        ];
+        let mut analyzer = McpStdioAnalyzer::new();
+        let output = analyzer
+            .process(Box::pin(stream::iter(input)))
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let rpc = output
+            .iter()
+            .filter(|event| event.data.get("rpc_kind").is_some())
+            .collect::<Vec<_>>();
+
+        assert_eq!(rpc.len(), 2);
+        assert_eq!(rpc[0].data["rpc_method"], "tools/list");
+        assert_eq!(rpc[0].data["rpc_id"], "3");
+        assert_eq!(rpc[1].data["rpc_kind"], "response");
+        assert_eq!(rpc[1].data["rpc_id"], "2");
+    }
+
+    #[test]
+    fn drops_a_stream_buffer_once_its_lines_are_consumed() {
+        let mut buffers = HashMap::new();
+        McpStdioAnalyzer::decode_event(
+            event(1, r#"{"jsonrpc":"2.0","id":1,"#),
+            &mut buffers,
+            DEFAULT_MAX_BUFFER_BYTES,
+        );
+        assert_eq!(buffers.len(), 1, "a partial line stays buffered");
+
+        let output = McpStdioAnalyzer::decode_event(
+            event(2, "\"result\":{}}\n"),
+            &mut buffers,
+            DEFAULT_MAX_BUFFER_BYTES,
+        );
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].data["rpc_kind"], "response");
+        assert!(buffers.is_empty(), "an emptied stream buffer is removed");
+    }
+
+    #[tokio::test]
+    async fn redacts_a_secret_split_across_two_chunks_after_reassembly() {
+        use crate::analyzers::{ContentRedactor, RedactionMode};
+
+        let secret = ["sk-proj-", "abc1234567890XYZ9876543210"].concat();
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"fetch","arguments":{{"token":"{secret}"}}}}}}"#
+        );
+        let split = line.find("abc123").unwrap();
+        let input = vec![
+            event(1, &line[..split]),
+            event(2, &format!("{}\n", &line[split..])),
+        ];
+
+        // Same order as the trace pipeline: reassemble, then redact.
+        let mut analyzer = McpStdioAnalyzer::new();
+        let mut redactor = ContentRedactor::with_mode(RedactionMode::Preview);
+        let reassembled = analyzer
+            .process(Box::pin(stream::iter(input)))
+            .await
+            .unwrap();
+        let output = redactor
+            .process(reassembled)
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+
+        let rpc = output
+            .iter()
+            .find(|event| event.data.get("rpc_kind").is_some())
+            .expect("the request is reassembled");
+        assert_eq!(rpc.data["rpc_tool_name"], "fetch");
+        let serialized =
+            serde_json::to_string(&output.iter().map(|e| &e.data).collect::<Vec<_>>()).unwrap();
+        assert!(!serialized.contains(&secret), "secret leaked: {serialized}");
+        assert!(serialized.contains("sk-proj-****3210"));
+    }
+
     #[tokio::test]
     async fn keeps_capture_safe_when_a_message_is_truncated_or_oversized() {
         let mut truncated = event(1, "{\"jsonrpc\":\"2.0\"}");
@@ -286,6 +384,10 @@ mod tests {
             .await;
 
         assert_eq!(output.len(), 2);
-        assert!(output.iter().all(|event| event.data.get("rpc_kind").is_none()));
+        assert!(
+            output
+                .iter()
+                .all(|event| event.data.get("rpc_kind").is_none())
+        );
     }
 }

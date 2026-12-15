@@ -267,7 +267,7 @@ the structured trace path (which reassembles newline-delimited JSON-RPC
 messages and materializes `tools/call` rows):
 
 ```bash
-sudo ./agentsight debug trace --pid <mcp_server_pid> --stdio --ssl=false --process=false --system=false
+sudo ./agentsight debug trace --pid <mcp_server_pid> --stdio --ssl=false --process=false
 ```
 
 For raw payload inspection, the standalone `stdiocap` BPF tool remains
