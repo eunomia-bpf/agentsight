@@ -662,7 +662,10 @@ static int attach_codex_ssl(struct sslsniff_bpf *skel, const char *binary)
 			return map_err;
 		}
 		warn("Failed to attach to %s: Codex/rustls plaintext write "
-		     "signatures were not recognized\n",
+		     "signatures were not recognized. They match the x86_64 "
+		     "Linux builds of Codex CLI " CODEX_SIGNATURE_RELEASES
+		     "; another release or architecture needs new "
+		     "signatures\n",
 		     binary);
 		return -ENOENT;
 	}

@@ -15,6 +15,11 @@
 
 #define CODEX_MAX_RUSTLS_OFFSETS 64
 
+/* The Codex CLI releases whose x86_64 Linux musl binaries the signatures
+ * below were checked against. Named in the error when none of them match. */
+#define CODEX_SIGNATURE_RELEASES \
+	"0.144.5, 0.151.0, 0.152.0, 0.160.0, 0.164.0, 0.171.0 and 0.172.0"
+
 struct codex_rustls_offset {
 	size_t offset;
 	bool vectored;
