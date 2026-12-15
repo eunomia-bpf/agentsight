@@ -335,6 +335,7 @@ pub(crate) struct FileAccessSummary {
     pub(crate) first_after_ms: Option<u64>,
     pub(crate) last_after_ms: Option<u64>,
     pub(crate) actions: BTreeMap<String, usize>,
+    pub(crate) outcomes: BTreeMap<String, usize>,
     pub(crate) directories: Vec<(String, usize)>,
 }
 
@@ -457,6 +458,11 @@ pub(crate) fn print_record_target_wait_error(error: impl std::fmt::Display) {
 
 pub(crate) fn print_record_shutdown() {
     println!("\n✓ Shutdown requested. Stopping target and monitoring.");
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn print_record_attach_shutdown() {
+    println!("\n✓ Shutdown requested. Stopping monitoring.");
 }
 
 pub(crate) fn print_record_session_summary(db_path: &str, summary: &SessionSummary) {
@@ -726,6 +732,7 @@ pub(crate) fn print_session_summary(summary: &SessionSummary) {
             file_window
         );
         print_count_map("file actions", &summary.file_access.actions);
+        print_file_outcomes(&summary.file_access.outcomes);
         if !summary.file_access.directories.is_empty() {
             let dirs = summary
                 .file_access
@@ -843,10 +850,23 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn print_process_exits(counts: &BTreeMap<String, usize>) {
+    print_ordered_counts("process exits", counts, &["failure", "success", "observed"]);
+}
+
+fn print_file_outcomes(counts: &BTreeMap<String, usize>) {
+    if counts.keys().any(|status| status != "observed") {
+        print_ordered_counts(
+            "file outcomes",
+            counts,
+            &["failure", "success", "unknown", "observed"],
+        );
+    }
+}
+
+fn print_ordered_counts(label: &str, counts: &BTreeMap<String, usize>, ordered: &[&str]) {
     if counts.is_empty() {
         return;
     }
-    let ordered = ["failure", "success", "observed"];
     let mut parts = ordered
         .iter()
         .filter_map(|status| {
@@ -861,11 +881,7 @@ fn print_process_exits(counts: &BTreeMap<String, usize>) {
             .filter(|(status, _)| !ordered.contains(&status.as_str()))
             .map(|(status, count)| format!("{status}({count})")),
     );
-    println!(
-        "{} process exits: {}",
-        counts.values().sum::<usize>(),
-        parts.join(", ")
-    );
+    println!("{label}: {}", parts.join(", "));
 }
 
 fn format_ms(ms: u64) -> String {

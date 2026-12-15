@@ -235,6 +235,7 @@ pub struct AuditCounters {
     pub process_exit_success: usize,
     pub process_exit_failure: usize,
     pub file_events: usize,
+    pub file_failures: usize,
     pub network_events: usize,
     pub unique_files: BTreeSet<String>,
 }
@@ -263,6 +264,11 @@ impl AuditCounters {
             }
             "file" => {
                 self.file_events += 1;
+                if row.status.as_deref() == Some("failure")
+                    && row.action.as_deref() != Some("open")
+                {
+                    self.file_failures += 1;
+                }
                 if let Some(target) = &row.target {
                     self.unique_files.insert(target.clone());
                 }
