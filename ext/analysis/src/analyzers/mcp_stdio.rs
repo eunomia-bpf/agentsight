@@ -96,11 +96,15 @@ impl McpStdioAnalyzer {
                 messages.push(enriched_event(&event, &line, value));
             }
         }
+        // The rest of a JSON-RPC message is still to come. Its raw chunk is not
+        // passed on: the whole message is emitted once its line completes, so
+        // redaction never sees a secret cut in half at a chunk boundary.
+        let holds_partial_message = buffer.trim_start().starts_with('{');
         if buffer.is_empty() {
             buffers.remove(&key);
         }
 
-        if messages.is_empty() {
+        if messages.is_empty() && !holds_partial_message {
             return vec![event];
         }
         messages
@@ -339,7 +343,7 @@ mod tests {
         let line = format!(
             r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"fetch","arguments":{{"token":"{secret}"}}}}}}"#
         );
-        let split = line.find("abc123").unwrap();
+        let split = line.find("7890XYZ").unwrap();
         let input = vec![
             event(1, &line[..split]),
             event(2, &format!("{}\n", &line[split..])),
@@ -367,6 +371,11 @@ mod tests {
         let serialized =
             serde_json::to_string(&output.iter().map(|e| &e.data).collect::<Vec<_>>()).unwrap();
         assert!(!serialized.contains(&secret), "secret leaked: {serialized}");
+        assert!(
+            !serialized.contains("abc1234567"),
+            "a chunk with half the secret leaked: {serialized}"
+        );
+        assert_eq!(output.len(), 1, "the first chunk is held, not emitted raw");
         assert!(serialized.contains("sk-proj-****3210"));
     }
 
