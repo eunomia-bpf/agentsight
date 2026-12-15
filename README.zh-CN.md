@@ -184,6 +184,23 @@ make build
 
 详见 [docs/agents.md](https://github.com/eunomia-bpf/agentsight/blob/master/docs/agents.md)，了解各智能体的详细设置、SSL 注意事项、浏览器捕获、MCP stdio 和高级选项。
 
+#### 已知限制
+
+- **可读取的 TLS 库：** OpenSSL 和 BoringSSL，无论是系统 `libssl.so`，还是静态链接进
+  智能体二进制（Node、Bun、Claude Code），由 `record -- <command>`、`record -c node`
+  或 `--binary-path` 找到。
+- **rustls 智能体：** Codex CLI 和 Grok Build 静态链接了去除符号的 rustls。AgentSight
+  通过标记字符串识别它们，并按已知版本的字节特征挂载，因此新版本可能无法挂载，或挂载后
+  捕获不到数据，直到特征更新。Codex CLI 0.171/0.172：[#292](https://github.com/eunomia-bpf/agentsight/issues/292)，
+  空数据问题的修复在 [#305](https://github.com/eunomia-bpf/agentsight/pull/305) 审阅中。goose 1.61.1 含有 Codex 标记字符串，
+  挂载被拒绝：[#293](https://github.com/eunomia-bpf/agentsight/issues/293)，修复在 [#296](https://github.com/eunomia-bpf/agentsight/pull/296) 审阅中（按符号挂载
+  未去除符号的 rustls 0.23 二进制）。
+- **其他 TLS 库** 目前不读取。`sslsniff` 带有 GnuTLS 和 NSS probe，但默认关闭，且没有
+  开启它们的选项。
+- **权限：** 实时捕获需要支持 eBPF 的 Linux，以及 root 或 `CAP_BPF`/`CAP_SYS_ADMIN`。
+  在 Docker 中，容器必须以特权模式运行并使用宿主机 PID 命名空间，详见
+  [docs/docker.md](https://github.com/eunomia-bpf/agentsight/blob/master/docs/docker.md)。
+
 ### OpenTelemetry 导出
 
 AgentSight 可以将捕获的 LLM 调用导出为 OpenTelemetry **GenAI**（`gen_ai.*`）span，

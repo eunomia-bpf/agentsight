@@ -261,6 +261,26 @@ For a saved SQLite session, run `agentsight report serve --db run.db` and open t
 
 See [docs/agents.md](https://github.com/eunomia-bpf/agentsight/blob/master/docs/agents.md) for agent-specific setup, SSL quirks, browser capture, MCP stdio, and advanced flags.
 
+#### Known limits
+
+- **TLS libraries read:** OpenSSL and BoringSSL, either as the system
+  `libssl.so` or statically linked into the agent's binary (Node, Bun, Claude
+  Code), which `record -- <command>`, `record -c node` or `--binary-path`
+  finds.
+- **rustls agents:** Codex CLI and Grok Build statically link a stripped
+  rustls. AgentSight recognizes them by marker strings and attaches through
+  byte signatures of known builds, so a newer release can fail to attach, or
+  attach and capture no bytes, until the signatures catch up. Codex CLI
+  0.171/0.172: [#292](https://github.com/eunomia-bpf/agentsight/issues/292), fix for the empty capture in review in
+  [#305](https://github.com/eunomia-bpf/agentsight/pull/305). goose 1.61.1, which contains a Codex marker string and
+  is refused: [#293](https://github.com/eunomia-bpf/agentsight/issues/293), fix in review in [#296](https://github.com/eunomia-bpf/agentsight/pull/296)
+  (attach unstripped rustls 0.23 binaries by symbol).
+- **Other TLS libraries** are not read today. `sslsniff` has GnuTLS and NSS
+  probes, but they are off and no option turns them on.
+- **Privileges:** live capture needs Linux with eBPF and root, or
+  `CAP_BPF`/`CAP_SYS_ADMIN`. In Docker, the container must run privileged in
+  the host PID namespace; see [docs/docker.md](https://github.com/eunomia-bpf/agentsight/blob/master/docs/docker.md).
+
 ### OpenTelemetry Export
 
 AgentSight can export captured LLM calls as OpenTelemetry **GenAI**
