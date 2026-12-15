@@ -653,8 +653,19 @@ static int attach_codex_ssl(struct sslsniff_bpf *skel, const char *binary)
 	int err = 0;
 
 	if (!have_write && !have_plain && !have_funnels) {
+		int map_err = codex_check_mappable(binary);
+
+		if (map_err) {
+			warn("Failed to attach to %s: cannot open and map it to "
+			     "match Codex/rustls signatures: %s\n",
+			     binary, strerror(-map_err));
+			return map_err;
+		}
 		warn("Failed to attach to %s: Codex/rustls plaintext write "
-		     "signatures were not recognized\n",
+		     "signatures were not recognized. They match the x86_64 "
+		     "Linux builds of Codex CLI " CODEX_SIGNATURE_RELEASES
+		     "; another release or architecture needs new "
+		     "signatures\n",
 		     binary);
 		return -ENOENT;
 	}

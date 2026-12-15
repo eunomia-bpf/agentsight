@@ -264,6 +264,28 @@ static void test_live_codex_buffer_plaintext(void)
 	}
 }
 
+static void test_mappable_check(void)
+{
+	char template[] = "/tmp/agentsight-codex-mappable-test.XXXXXX";
+	char *fixture = write_fixture(true);
+	int fd = mkstemp(template);
+
+	check(codex_check_mappable("/nonexistent/agentsight/codex") == -ENOENT,
+	      "mappable check reports ENOENT for a missing binary");
+	check(fd >= 0 && codex_check_mappable(template) == -ENOEXEC,
+	      "mappable check rejects an empty file");
+	check(fixture && codex_check_mappable(fixture) == 0,
+	      "mappable check accepts a readable binary");
+	if (fd >= 0) {
+		close(fd);
+		unlink(template);
+	}
+	if (fixture) {
+		unlink(fixture);
+		free(fixture);
+	}
+}
+
 int main(void)
 {
 	printf("===== Codex offset tests =====\n");
@@ -273,6 +295,7 @@ int main(void)
 	test_codex_buffer_plaintext_signature();
 	test_codex_buffer_plaintext_v2_signature();
 	test_live_codex_buffer_plaintext();
+	test_mappable_check();
 	printf("Tests passed: %d\n", tests_run - tests_failed);
 	printf("Tests failed: %d\n", tests_failed);
 	return tests_failed == 0 ? 0 : 1;

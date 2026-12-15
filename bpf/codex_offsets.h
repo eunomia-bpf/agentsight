@@ -15,6 +15,11 @@
 
 #define CODEX_MAX_RUSTLS_OFFSETS 64
 
+/* The Codex CLI releases whose x86_64 Linux musl binaries the signatures
+ * below were checked against. Named in the error when none of them match. */
+#define CODEX_SIGNATURE_RELEASES \
+	"0.144.5, 0.151.0, 0.152.0, 0.160.0, 0.164.0, 0.171.0 and 0.172.0"
+
 struct codex_rustls_offset {
 	size_t offset;
 	bool vectored;
@@ -151,6 +156,39 @@ static bool codex_add_rustls_offset(struct codex_rustls_offsets *out,
 		.vectored = vectored,
 	};
 	return true;
+}
+
+/* The finders below return false both when the binary has no matching
+ * signature and when it cannot be opened or mapped. Callers use this to tell
+ * the two apart: 0 when binary_path opens and maps read-only, -errno
+ * otherwise (-ENOEXEC for an empty file). */
+static int codex_check_mappable(const char *binary_path)
+{
+	struct stat st;
+	void *data;
+	int fd, err;
+
+	fd = open(binary_path, O_RDONLY);
+	if (fd < 0)
+		return -errno;
+	if (fstat(fd, &st) < 0) {
+		err = -errno;
+		close(fd);
+		return err;
+	}
+	if (st.st_size <= 0) {
+		close(fd);
+		return -ENOEXEC;
+	}
+	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (data == MAP_FAILED) {
+		err = -errno;
+		close(fd);
+		return err;
+	}
+	munmap(data, (size_t)st.st_size);
+	close(fd);
+	return 0;
 }
 
 static bool codex_find_rustls_offsets(const char *binary_path,
