@@ -70,6 +70,10 @@ sudo ./bpf/process -c python
   Quick Start.
 - When changing user-facing CLI behavior, update the focused reference docs and
   examples that describe that behavior, but avoid broad README churn.
+- Maintainer decision, 2026-12-15, on closing #324 (a "Known limits" section
+  added to `README.md` and `README.zh-CN.md`, listing where TLS capture stops
+  and the open issues that track it) and its issue #323, verbatim:
+  “禁止类似的东西”
 
 ## Architecture
 
