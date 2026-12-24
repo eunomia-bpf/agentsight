@@ -747,7 +747,7 @@ fn insert_task_outcome(sample: &mut Operation, terminal_paths: &BTreeSet<Vec<Str
         .iter()
         .any(|terminal| terminal.as_slice() == task_path);
     let related = terminal_paths.iter().any(|terminal| {
-        terminal.as_slice().starts_with(task_path) || task_path.starts_with(terminal.as_slice())
+        terminal.starts_with(task_path) || task_path.starts_with(terminal.as_slice())
     });
     sample.insert(
         "outcome",
