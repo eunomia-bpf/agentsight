@@ -353,13 +353,12 @@ pub(crate) fn print_event_json(event: &Event) {
         *data_field = Value::String(common::data_to_string(data_field));
     }
 
-    println!(
-        "{}",
-        serde_json::to_string(&value)
-            .unwrap_or_else(|e| format!("{{\"error\":\"failed to render event: {}\"}}", e))
-    );
     use std::io::Write;
-    let _ = std::io::stdout().flush();
+    let line = serde_json::to_string(&value)
+        .unwrap_or_else(|e| format!("{{\"error\":\"failed to render event: {}\"}}", e));
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "{line}");
+    let _ = stdout.flush();
 }
 
 pub(crate) fn clear_screen() {
@@ -391,7 +390,9 @@ pub(crate) fn print_trace_start(runners: usize, analyzers: usize) {
 }
 
 pub(crate) fn print_trace_shutdown() {
-    println!("✓ Shutdown requested. Stopping monitoring.");
+    let mut stdout = std::io::stdout().lock();
+    use std::io::Write;
+    let _ = writeln!(stdout, "✓ Shutdown requested. Stopping monitoring.");
 }
 
 pub(crate) fn print_web_server_start(url: &str) {
@@ -456,7 +457,9 @@ pub(crate) fn print_record_target_wait_error(error: impl std::fmt::Display) {
 }
 
 pub(crate) fn print_record_shutdown() {
-    println!("\n✓ Shutdown requested. Stopping target and monitoring.");
+    let mut stdout = std::io::stdout().lock();
+    use std::io::Write;
+    let _ = writeln!(stdout, "\n✓ Shutdown requested. Stopping target and monitoring.");
 }
 
 pub(crate) fn print_record_session_summary(db_path: &str, summary: &SessionSummary) {
