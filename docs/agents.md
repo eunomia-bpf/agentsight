@@ -263,7 +263,20 @@ sudo ./bpf/browsertrace --binary-path /snap/firefox/current/usr/lib/firefox/fire
 ## Local MCP over stdio
 
 For local MCP servers that communicate over `stdio` instead of HTTP/TLS, use
-the standalone `stdiocap` BPF tool:
+the structured trace path (which reassembles newline-delimited JSON-RPC
+messages and materializes `tools/call` rows):
+
+```bash
+sudo ./agentsight debug trace --pid <mcp_server_pid> --stdio --ssl=false --process=false
+```
+
+Each call appears as one tool row that goes from `observed` to `success` or
+`failure` when its response is seen. A single read or write over 8192 bytes is
+captured truncated, so a message inside it stays raw stdio, and a call whose
+response is lost that way stays `observed`.
+
+For raw payload inspection, the standalone `stdiocap` BPF tool remains
+available:
 
 ```bash
 # Capture stdin/stdout/stderr payloads for a local MCP server process
