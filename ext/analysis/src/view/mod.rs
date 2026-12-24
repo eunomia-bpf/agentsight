@@ -48,8 +48,8 @@ pub struct MaterializedView {
     pending: HashMap<(u32, u64), VecDeque<PendingRequest>>,
     pending_by_exchange: HashMap<String, PendingRequest>,
     active_processes: HashMap<(u32, Option<u64>), String>,
-    /// Open stdio `tools/call` requests keyed by (pid, request direction, JSON-RPC id).
-    pending_stdio_tools: HashMap<(u32, String, String), ToolCallRow>,
+    /// Open stdio `tools/call` requests.
+    pending_stdio_tools: HashMap<StdioRequestKey, ToolCallRow>,
     counts: ViewCounts,
     start_timestamp_ms: Option<u64>,
     end_timestamp_ms: Option<u64>,
@@ -68,6 +68,16 @@ struct ViewCounts {
     sessions: i64,
     network_targets: i64,
     resource_samples: i64,
+}
+
+/// Identity of an open stdio request. A JSON-RPC id is only unique per sender
+/// and connection, so the id alone, or with the PID, can name several requests.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StdioRequestKey {
+    pid: u32,
+    fd: Option<i64>,
+    direction: String,
+    rpc_id: String,
 }
 
 #[derive(Debug, Clone)]

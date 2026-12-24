@@ -13,7 +13,7 @@ use crate::view::{
     CanonicalEvent, EventKind, body_json, extract_model, extract_token_usage,
     extract_token_usage_from_sse, normalize_event, provider_from_host,
 };
-use crate::view::{MaterializedView, PendingRequest};
+use crate::view::{MaterializedView, PendingRequest, StdioRequestKey};
 use serde_json::Value;
 
 const PENDING_REQUEST_TTL_MS: u64 = 5 * 60 * 1_000;
@@ -615,6 +615,7 @@ impl MaterializedView {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_ascii_uppercase();
+        let fd = event.attributes.get("fd").and_then(Value::as_i64);
         let rpc_id = event
             .attributes
             .get("rpc_id")
@@ -635,13 +636,16 @@ impl MaterializedView {
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or(Value::Null);
-            let key = rpc_id.map(|id| (pid, direction.clone(), id.to_string()));
+            let key = rpc_id.map(|id| StdioRequestKey {
+                pid,
+                fd,
+                direction: direction.clone(),
+                rpc_id: id.to_string(),
+            });
             let row = ToolCallRow {
-                id: format!(
-                    "mcp-stdio-{}-{}",
-                    pid,
-                    sanitize_id(rpc_id.unwrap_or(&event.event_id))
-                ),
+                // JSON-RPC ids restart with every connection, so the row is
+                // named after its request event, not after the id.
+                id: format!("mcp-stdio-{}", event.event_id),
                 session_id: None,
                 conversation_id: None,
                 timestamp_ms: event.timestamp_ms,
@@ -702,13 +706,15 @@ impl MaterializedView {
         let same_pid = self
             .pending_stdio_tools
             .keys()
-            .filter(|(p, dir, id)| *p == pid && id == rpc_id && dir != direction)
+            .filter(|key| key.pid == pid && key.rpc_id == rpc_id && key.direction != direction)
             .cloned()
             .collect::<Vec<_>>();
         if same_pid.len() == 1 {
             return self.pending_stdio_tools.remove(&same_pid[0]);
         }
         if !same_pid.is_empty() {
+            // One process with several MCP peers (all-fds capture) reuses ids
+            // across its pipes, and no event says which pipes form a pair.
             return None;
         }
         // A session-level stdio capture can observe the request in a client
@@ -718,7 +724,7 @@ impl MaterializedView {
         let other_pid = self
             .pending_stdio_tools
             .keys()
-            .filter(|(p, dir, id)| *p != pid && id == rpc_id && dir == direction)
+            .filter(|key| key.pid != pid && key.rpc_id == rpc_id && key.direction == direction)
             .cloned()
             .collect::<Vec<_>>();
         (other_pid.len() == 1).then(|| self.pending_stdio_tools.remove(&other_pid[0]))?
@@ -2000,6 +2006,80 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(tool_rows(&view)[0].status.as_deref(), Some("success"));
+    }
+
+    fn tool_result(id: u64, text: &str) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "result": {"content": text}})
+    }
+
+    #[test]
+    fn mcp_stdio_reused_request_id_keeps_both_calls() {
+        let mut view = MaterializedView::new();
+        for (start, text) in [(1_000, "first"), (2_000, "second")] {
+            view.ingest_event(&mcp_stdio_rpc(start, 42, "READ", tools_call(1)))
+                .unwrap();
+            view.ingest_event(&mcp_stdio_rpc(
+                start + 10,
+                42,
+                "WRITE",
+                tool_result(1, text),
+            ))
+            .unwrap();
+        }
+
+        let mut rows = tool_rows(&view);
+        rows.sort_by_key(|row| row.timestamp_ms);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].output["content"], "first");
+        assert_eq!(rows[1].output["content"], "second");
+        assert!(rows.iter().all(|row| row.duration_ms == Some(10)));
+    }
+
+    #[test]
+    fn mcp_stdio_same_id_on_two_servers_pairs_with_its_own_response() {
+        let mut view = MaterializedView::new();
+        for (timestamp, pid) in [(1_000, 42), (1_001, 43)] {
+            view.ingest_event(&mcp_stdio_rpc(timestamp, pid, "READ", tools_call(1)))
+                .unwrap();
+        }
+        for (timestamp, pid, text) in [(1_010, 43, "from 43"), (1_020, 42, "from 42")] {
+            view.ingest_event(&mcp_stdio_rpc(
+                timestamp,
+                pid,
+                "WRITE",
+                tool_result(1, text),
+            ))
+            .unwrap();
+        }
+
+        let rows = tool_rows(&view);
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let pid = row.related_pid.unwrap();
+            assert_eq!(row.output["content"], format!("from {pid}"));
+        }
+    }
+
+    #[test]
+    fn mcp_stdio_same_id_on_two_fds_of_one_client_is_not_guessed() {
+        // With --stdio-all-fds a client's pipes to two servers share its PID,
+        // and nothing in the capture says which pipes belong together.
+        let mut view = MaterializedView::new();
+        for (timestamp, fd) in [(1_000, 20), (1_001, 30)] {
+            let mut request = mcp_stdio_rpc(timestamp, 10, "WRITE", tools_call(1));
+            request.data["fd"] = json!(fd);
+            view.ingest_event(&request).unwrap();
+        }
+        let mut response = mcp_stdio_rpc(1_010, 10, "READ", tool_result(1, "from the first"));
+        response.data["fd"] = json!(21);
+        view.ingest_event(&response).unwrap();
+
+        let rows = tool_rows(&view);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row.status.as_deref() == Some("observed"))
+        );
     }
 
     #[test]
