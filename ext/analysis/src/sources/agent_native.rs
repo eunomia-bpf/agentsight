@@ -31,6 +31,7 @@ const SESSION_ID_HEADER_BYTES: u64 = 64 * 1024;
 // production code here cannot reference constants the registry version lacks.
 const CURSOR_AGENT_TYPE: &str = "cursor";
 const CODEBUDDY_AGENT_TYPE: &str = "codebuddy";
+const ANTIGRAVITY_AGENT_TYPE: &str = "antigravity";
 
 #[derive(Clone, Debug)]
 struct ObservedCodexPrompt {
@@ -129,6 +130,16 @@ fn session_candidate_id(candidate: &agent_session::SessionCandidate) -> Option<S
             .path
             .file_stem()
             .and_then(|stem| stem.to_str())
+            .map(str::to_string);
+    }
+    if candidate.agent == ANTIGRAVITY_AGENT_TYPE {
+        // brain/<conversation-id>/.system_generated/logs/transcript.jsonl
+        return candidate
+            .path
+            .ancestors()
+            .nth(3)
+            .and_then(Path::file_name)
+            .and_then(|id| id.to_str())
             .map(str::to_string);
     }
     let mut header = Vec::new();
@@ -1919,6 +1930,19 @@ mod tests {
             session_candidate_id(&candidate).as_deref(),
             Some("gemini-session")
         );
+    }
+
+    #[test]
+    fn exact_lookup_reads_antigravity_id_from_the_conversation_directory() {
+        let path = Path::new("/home/dev/.gemini/antigravity/brain/conv-1")
+            .join(".system_generated/logs/transcript_full.jsonl");
+        let candidate = agent_session::SessionCandidate {
+            agent: ANTIGRAVITY_AGENT_TYPE,
+            path,
+            updated: UNIX_EPOCH,
+        };
+
+        assert_eq!(session_candidate_id(&candidate).as_deref(), Some("conv-1"));
     }
 
     #[test]
