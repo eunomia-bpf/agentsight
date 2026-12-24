@@ -157,7 +157,7 @@ fn dedupe_antigravity_candidates(out: &mut Vec<SessionCandidate>) {
             .path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("transcript_full.jsonl"));
+            .is_some_and(|name| name == "transcript_full.jsonl");
         let rank = (is_full, candidate.updated, idx);
         match best.get_mut(&session_id) {
             None => {
@@ -388,8 +388,6 @@ fn loose_agent_source_for_path(path: &Path) -> Option<&'static str> {
         Some(AGENT_CLAUDE)
     } else if value.contains("/cursor/") && value.contains("agent-transcripts") {
         Some(AGENT_CURSOR)
-    } else if is_antigravity_transcript(path) {
-        Some(AGENT_ANTIGRAVITY)
     } else if value.contains("codebuddy") && value.contains("/projects/") {
         Some(AGENT_CODEBUDDY)
     } else {
@@ -2521,60 +2519,56 @@ fn walk_agent_files(agent: &'static str, dir: &Path, f: &mut dyn FnMut(&Path, &f
     }
 }
 
+/// `brain` directories of the installed Antigravity variants (`antigravity`,
+/// `antigravity-cli`, `Antigravity IDE`, ...). The names are read from disk
+/// rather than guessed: on a case-insensitive filesystem `antigravity` and
+/// `Antigravity` are one directory and must be walked once.
 fn antigravity_roots(home: &Path) -> Vec<PathBuf> {
-    [
-        "antigravity-cli",
-        "antigravity",
-        "antigravity-ide",
-        "Antigravity",
-        "Antigravity IDE",
-    ]
-    .into_iter()
-    .map(|name| home.join(".gemini").join(name).join("brain"))
-    .collect()
+    let mut roots = fs::read_dir(home.join(".gemini"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| is_antigravity_dir_name(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path().join("brain"))
+        .collect::<Vec<_>>();
+    roots.sort();
+    roots
 }
 
-fn path_component_names(path: &Path) -> Vec<String> {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy().to_ascii_lowercase())
-        .collect()
+fn is_antigravity_dir_name(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("antigravity")
 }
 
 fn is_antigravity_transcript(path: &Path) -> bool {
-    let is_jsonl = path.extension().and_then(|ext| ext.to_str()) == Some("jsonl");
-    let is_transcript = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.eq_ignore_ascii_case("transcript.jsonl")
-                || name.eq_ignore_ascii_case("transcript_full.jsonl")
-        });
-    if !is_jsonl || !is_transcript {
-        return false;
-    }
-    let components = path_component_names(path);
-    let Some(gemini) = components.iter().position(|name| name == ".gemini") else {
-        return false;
-    };
-    components
-        .iter()
-        .skip(gemini + 1)
-        .any(|name| name.starts_with("antigravity"))
-        && components.iter().any(|name| name == "brain")
-        && components.iter().any(|name| name == ".system_generated")
-        && components.iter().any(|name| name == "logs")
+    antigravity_session_id(path).is_some()
 }
 
+/// Conversation id of
+/// `.gemini/<antigravity*>/brain/<id>/.system_generated/logs/transcript[_full].jsonl`,
+/// or `None` for any other path.
 fn antigravity_session_id(path: &Path) -> Option<String> {
-    let components = path.components().collect::<Vec<_>>();
-    let brain = components.iter().position(|component| {
-        component
-            .as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case("brain")
-    })?;
-    let id = components.get(brain + 1)?.as_os_str().to_string_lossy();
-    (!id.is_empty()).then(|| id.into_owned())
+    let value = normalize_path_text(&path.to_string_lossy());
+    let parts = value.split('/').collect::<Vec<_>>();
+    let [
+        ..,
+        gemini,
+        variant,
+        brain,
+        id,
+        generated,
+        logs,
+        "transcript.jsonl" | "transcript_full.jsonl",
+    ] = parts.as_slice()
+    else {
+        return None;
+    };
+    (*gemini == ".gemini"
+        && is_antigravity_dir_name(variant)
+        && *brain == "brain"
+        && !id.is_empty()
+        && *generated == ".system_generated"
+        && *logs == "logs")
+        .then(|| id.to_string())
 }
 
 fn is_agent_session_file(path: &Path) -> bool {
@@ -2782,7 +2776,10 @@ fn tool_event_from_input(
 
 fn extract_tool_paths(name: &str, input: &Value, command: &str, effect: &str) -> Vec<ToolPath> {
     let lower = name.to_ascii_lowercase();
-    let is_shell = lower.contains("bash") || lower.contains("exec") || lower.contains("shell");
+    let is_shell = lower.contains("bash")
+        || lower.contains("exec")
+        || lower.contains("shell")
+        || lower == "run_command";
     let default_access = if lower.contains("read")
         || lower.contains("grep")
         || lower.contains("glob")
@@ -3762,7 +3759,10 @@ fn explicit_exit_codes(output: &str) -> Vec<i32> {
 
 pub fn tool_category(name: &str, command: &str) -> String {
     let n = name.to_ascii_lowercase();
-    if n.ends_with("exec_command") || n.ends_with("shell_command") || n == "bash" || n == "shell" {
+    if n.ends_with("exec_command")
+        || n.ends_with("shell_command")
+        || ["bash", "shell", "run_command"].contains(&n.as_str())
+    {
         "shell"
     } else if [
         "apply_patch",
@@ -5332,9 +5332,35 @@ mod tests {
             .expect("Antigravity session");
         assert_eq!(session.tools.get("run_command"), Some(&1));
         assert_eq!(session.events.tools.len(), 1);
+        let tool = &session.events.tools[0];
+        assert_eq!(tool.command, "cargo test -p agent-session");
+        assert_eq!(tool.category, "shell");
+        assert_eq!(tool.command_name, "cargo");
+        assert_eq!(tool.process_chain, ["cargo"]);
+        assert_eq!(tool.effect, "test");
+    }
+
+    #[test]
+    fn antigravity_run_command_records_touched_paths() {
+        let path = PathBuf::from(
+            "/home/dev/.gemini/antigravity/brain/conv-rm/.system_generated/logs/transcript.jsonl",
+        );
+        let content = r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-06-28T10:04:20Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"rm build/out.log","Cwd":"/repo"}}]}"#;
+
+        let session = parse_session_content(AGENT_ANTIGRAVITY, &path, UNIX_EPOCH, content)
+            .expect("Antigravity session");
+        let paths = &session.events.tools[0].paths;
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].path, "/repo/build/out.log");
+        assert_eq!(paths[0].access, "delete");
+    }
+
+    #[test]
+    fn antigravity_ids_survive_a_brain_directory_above_the_profile() {
+        let logs = "/home/brain/.gemini/antigravity/brain/conv-9/.system_generated/logs";
         assert_eq!(
-            session.events.tools[0].command,
-            "cargo test -p agent-session"
+            antigravity_session_id(&Path::new(logs).join("transcript.jsonl")),
+            Some("conv-9".to_string())
         );
     }
 
@@ -5349,7 +5375,9 @@ mod tests {
             std::process::id()
         ));
         let home = root.join("profile");
-        let logs = home.join(".gemini/antigravity-cli/brain/conv-1/.system_generated/logs");
+        // `Antigravity` names this same directory on macOS and Windows, so the
+        // conversation must not be counted under a second root there either.
+        let logs = home.join(".gemini/antigravity/brain/conv-1/.system_generated/logs");
         fs::create_dir_all(&logs).unwrap();
         let line = r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-06-28T10:04:18Z","content":"<USER_REQUEST>hi</USER_REQUEST>"}"#;
         fs::write(logs.join("transcript.jsonl"), line).unwrap();
@@ -5399,6 +5427,15 @@ mod tests {
                 r"C:\Users\dev\.codebuddy\projects\repo\a945feca-2398-4a70-87cb-dbfa58c57f2e.jsonl"
             )),
             Some(AGENT_CODEBUDDY)
+        );
+        let antigravity = Path::new(
+            r"C:\Users\dev\.gemini\Antigravity IDE\brain\conv-1\.system_generated\logs\transcript_full.jsonl",
+        );
+        assert_eq!(agent_source_for_path(antigravity), Some(AGENT_ANTIGRAVITY));
+        assert!(is_agent_file_for(AGENT_ANTIGRAVITY, antigravity));
+        assert_eq!(
+            antigravity_session_id(antigravity),
+            Some("conv-1".to_string())
         );
     }
 

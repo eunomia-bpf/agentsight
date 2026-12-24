@@ -208,13 +208,14 @@ agentsight top
 agentsight report --local
 ```
 
-AgentSight scans the CLI and IDE roots under `~/.gemini/`, including
-`antigravity-cli`, `antigravity`, `antigravity-ide`, `Antigravity`, and
-`Antigravity IDE`. For each `brain/<conversation-id>` directory it prefers
-`.system_generated/logs/transcript_full.jsonl`, falling back to
-`transcript.jsonl` when the full log is absent. `USER_INPUT` steps become
-prompts; `PLANNER_RESPONSE` prose and `tool_calls` become assistant and tool
-events, including common workspace and file arguments.
+AgentSight scans every `antigravity*` directory under `~/.gemini/` (the name
+differs between the CLI, the IDE, and releases, for example `antigravity-cli`,
+`antigravity`, and `Antigravity IDE`). For each `brain/<conversation-id>`
+directory it prefers `.system_generated/logs/transcript_full.jsonl`, falling
+back to `transcript.jsonl` when the full log is absent. `USER_INPUT` steps
+become prompts; `PLANNER_RESPONSE` prose and `tool_calls` become assistant and
+tool events. `run_command` calls are read as shell commands, so they carry the
+same process and file evidence as other agents' shell tools.
 
 The encrypted/opaque `.pb` and SQLite conversation stores are not opened by
 the session parser. They may contain additional model or token metadata, but
