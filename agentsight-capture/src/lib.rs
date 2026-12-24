@@ -15,6 +15,7 @@ pub mod binary_resolver;
 pub mod event;
 pub mod runners;
 pub mod sandbox;
+pub mod shutdown;
 pub mod sources;
 pub mod time;
 

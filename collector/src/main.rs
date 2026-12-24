@@ -8,15 +8,11 @@ use clap_complete::{Shell, generate};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Mutex, OnceLock};
 use tokio::signal;
-use tokio::sync::Notify;
 
 pub(crate) use agentsight_capture::{
-    analyzers, binary_extractor, binary_resolver, event, model, runners, sinks, text,
+    analyzers, binary_extractor, binary_resolver, event, model, runners, shutdown, sinks, text,
 };
 
 mod cli_db;
@@ -53,8 +49,6 @@ use output::{print_record_session_db_error, print_report_local_sessions_warning}
 use server::container_bridge::run_stdio_bridge;
 use sources::session_db::{latest_session_db, run_db_list};
 
-static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
 static TUI_DIAGNOSTICS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 
 struct TuiDiagnosticWriter;
@@ -102,15 +96,6 @@ pub(crate) fn recent_tui_diagnostics(limit: usize) -> Vec<String> {
     out
 }
 
-fn shutdown_notify() -> Arc<Notify> {
-    SHUTDOWN_NOTIFY
-        .get_or_init(|| Arc::new(Notify::new()))
-        .clone()
-}
-
-pub(crate) fn shutdown_requested() -> bool {
-    SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
-}
 
 fn interactive_terminal_available() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
@@ -159,13 +144,14 @@ async fn setup_signal_handler(suppress_terminal_output: bool) {
 }
 
 fn notify_shutdown(suppress_terminal_output: bool) {
+    shutdown::request();
     if !suppress_terminal_output {
-        println!("\n\nReceived shutdown signal, shutting down...");
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "\n\nReceived shutdown signal, shutting down...");
+        drop(stdout);
         print_global_http_filter_metrics();
         print_global_ssl_filter_metrics();
     }
-    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
-    shutdown_notify().notify_waiters();
 }
 
 #[derive(Parser)]
@@ -590,7 +576,7 @@ async fn run_report_serve(
         start_web_server_if_enabled(true, listen, server_port, view, db.map(str::to_string))
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-    shutdown_notify().notified().await;
+    shutdown::wait().await;
     Ok(())
 }
 

@@ -229,17 +229,34 @@ pub(crate) async fn run_exec(
     }
     print_record_launch(command);
 
-    tokio::time::sleep(tokio::time::Duration::from_millis(250)).await;
+    tokio::select! {
+        _ = crate::shutdown::wait() => {
+            stop_child(&mut child).await;
+            print_record_shutdown();
+            drop(stream);
+            drop(agent);
+            return Ok(db_path_for_summary);
+        }
+        _ = tokio::time::sleep(tokio::time::Duration::from_millis(250)) => {}
+    }
     if let Err(e) = continue_child(child_pid) {
         stop_child(&mut child).await;
         return Err(e);
     }
 
-    let shutdown = crate::shutdown_notify();
     let mut target_exited = false;
     // Consume events and watch for the child to exit, whichever happens.
     loop {
+        if crate::shutdown::requested() {
+            print_record_shutdown();
+            break;
+        }
         tokio::select! {
+            biased;
+            _ = crate::shutdown::wait() => {
+                print_record_shutdown();
+                break;
+            }
             maybe_event = stream.next() => {
                 match maybe_event {
                     Some(event) => {
@@ -263,10 +280,6 @@ pub(crate) async fn run_exec(
                 }
                 target_exited = true;
                 drain_stream_for(&mut stream, tokio::time::Duration::from_millis(5000)).await?;
-                break;
-            }
-            _ = shutdown.notified() => {
-                print_record_shutdown();
                 break;
             }
         }

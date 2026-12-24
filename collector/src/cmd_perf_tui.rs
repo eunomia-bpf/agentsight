@@ -134,7 +134,7 @@ where
             );
         })?;
 
-        if count.is_some_and(|max| refreshes >= max) || crate::shutdown_requested() {
+        if count.is_some_and(|max| refreshes >= max) || crate::shutdown::requested() {
             break;
         }
 

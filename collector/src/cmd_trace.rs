@@ -413,6 +413,9 @@ pub(crate) async fn run_trace(
             .await
             .map_err(|e| RunnerError::from(format!("Failed to start server: {}", e)))?;
 
+    if crate::shutdown::requested() {
+        return Ok(());
+    }
     let mut stream = agent.run().await?;
 
     // Drive the stream so the analyzer chain (file logging, storage, etc.) runs.
@@ -580,9 +583,14 @@ pub(crate) async fn run_trace_silent_until_cancel(
     .map_err(|e| RunnerError::from(format!("Failed to start server: {}", e)))?;
     let server_url = server.as_ref().map(|server| server.url.clone());
 
+    if crate::shutdown::requested() {
+        return Ok(server_url);
+    }
     let mut stream = agent.run().await?;
-    let shutdown = crate::shutdown_notify();
     loop {
+        if crate::shutdown::requested() {
+            break;
+        }
         tokio::select! {
             maybe_event = stream.next() => {
                 match maybe_event {
@@ -597,7 +605,7 @@ pub(crate) async fn run_trace_silent_until_cancel(
             _ = &mut cancel => {
                 break;
             }
-            _ = shutdown.notified() => {
+            _ = crate::shutdown::wait() => {
                 break;
             }
         }
@@ -611,9 +619,17 @@ pub(crate) async fn drive_stream_until_shutdown(
     stream: &mut EventStream,
     print_events: bool,
 ) -> Result<(), RunnerError> {
-    let shutdown = crate::shutdown_notify();
     loop {
+        if crate::shutdown::requested() {
+            print_trace_shutdown();
+            break;
+        }
         tokio::select! {
+            biased;
+            _ = crate::shutdown::wait() => {
+                print_trace_shutdown();
+                break;
+            }
             maybe_event = stream.next() => {
                 match maybe_event {
                     Some(event) => {
@@ -627,10 +643,6 @@ pub(crate) async fn drive_stream_until_shutdown(
                     None => break,
                 }
             }
-            _ = shutdown.notified() => {
-                print_trace_shutdown();
-                break;
-            }
         }
     }
     Ok(())
@@ -640,10 +652,12 @@ pub(crate) async fn drain_stream_for(
     stream: &mut EventStream,
     duration: tokio::time::Duration,
 ) -> Result<(), RunnerError> {
-    let shutdown = crate::shutdown_notify();
     let deadline = tokio::time::sleep(duration);
     tokio::pin!(deadline);
     loop {
+        if crate::shutdown::requested() {
+            break;
+        }
         tokio::select! {
             maybe_event = stream.next() => {
                 match maybe_event {
@@ -658,7 +672,7 @@ pub(crate) async fn drain_stream_for(
             _ = &mut deadline => {
                 break;
             }
-            _ = shutdown.notified() => {
+            _ = crate::shutdown::wait() => {
                 break;
             }
         }
@@ -713,6 +727,9 @@ pub(crate) async fn run_debug_runner<R: Runner>(
         start_web_server_if_enabled(enable_server, server_listen, server_port, live_view, None)
             .await
             .map_err(|e| RunnerError::from(format!("Failed to start server: {}", e)))?;
+    if crate::shutdown::requested() {
+        return Ok(());
+    }
     let mut stream = runner.run().await?;
     drive_stream_until_shutdown(&mut stream, !quiet).await?;
     Ok(())

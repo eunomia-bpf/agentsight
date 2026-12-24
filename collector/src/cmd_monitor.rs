@@ -118,7 +118,6 @@ pub(crate) async fn run_monitor() -> Result<(), Box<dyn std::error::Error + Send
 
     let mut live_view = LiveView::default();
     let interval = Duration::from_secs(MONITOR_INTERVAL_SECS);
-    let shutdown = crate::shutdown_notify();
 
     println!(
         "Monitoring matched agent sessions every {}s",
@@ -134,13 +133,13 @@ pub(crate) async fn run_monitor() -> Result<(), Box<dyn std::error::Error + Send
         print_monitor_tick(store.path(), &stats);
         io::stdout().flush()?;
 
-        if crate::shutdown_requested() {
+        if crate::shutdown::requested() {
             break;
         }
 
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
-            _ = shutdown.notified() => break,
+            _ = crate::shutdown::wait() => break,
         }
     }
 
