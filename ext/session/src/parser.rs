@@ -14,7 +14,9 @@ use crate::types::{
     AgentSession, LlmResponse, PlanStep, SessionCandidate, SessionDirStat, SessionEvents,
     TokenUsage, ToolEvent, ToolPath, UserPrompt,
 };
-use crate::{AGENT_CLAUDE, AGENT_CODEBUDDY, AGENT_CODEX, AGENT_CURSOR, AGENT_GEMINI};
+use crate::{
+    AGENT_ANTIGRAVITY, AGENT_CLAUDE, AGENT_CODEBUDDY, AGENT_CODEX, AGENT_CURSOR, AGENT_GEMINI,
+};
 
 /// Discover all session files in the user's home directory.
 pub fn discover_session_files() -> Vec<SessionCandidate> {
@@ -54,6 +56,16 @@ fn discover_session_files_in_roots(
         });
     }
     dedupe_cursor_candidates(&mut out);
+    for root in antigravity_roots(home) {
+        walk_agent_files(AGENT_ANTIGRAVITY, &root, &mut |path, meta| {
+            out.push(SessionCandidate {
+                agent: AGENT_ANTIGRAVITY,
+                path: path.to_path_buf(),
+                updated: candidate_updated(AGENT_ANTIGRAVITY, path, meta),
+            });
+        });
+    }
+    dedupe_antigravity_candidates(&mut out);
     out
 }
 
@@ -67,6 +79,7 @@ pub fn discover_session_files_in_dir(agent: &'static str, dir: &Path) -> Vec<Ses
         });
     });
     dedupe_cursor_candidates(&mut out);
+    dedupe_antigravity_candidates(&mut out);
     out
 }
 
@@ -130,6 +143,40 @@ fn dedupe_cursor_candidates(out: &mut Vec<SessionCandidate>) {
     out.retain(|_| !drop.next().unwrap_or_default());
 }
 
+fn dedupe_antigravity_candidates(out: &mut Vec<SessionCandidate>) {
+    let mut best: BTreeMap<String, (bool, SystemTime, usize)> = BTreeMap::new();
+    let mut drop = vec![false; out.len()];
+    for (idx, candidate) in out.iter().enumerate() {
+        if candidate.agent != AGENT_ANTIGRAVITY {
+            continue;
+        }
+        let Some(session_id) = antigravity_session_id(&candidate.path) else {
+            continue;
+        };
+        let is_full = candidate
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "transcript_full.jsonl");
+        let rank = (is_full, candidate.updated, idx);
+        match best.get_mut(&session_id) {
+            None => {
+                best.insert(session_id, rank);
+            }
+            Some(entry) => {
+                if (rank.0, rank.1) > (entry.0, entry.1) {
+                    drop[entry.2] = true;
+                    *entry = rank;
+                } else {
+                    drop[idx] = true;
+                }
+            }
+        }
+    }
+    let mut drop = drop.into_iter();
+    out.retain(|_| !drop.next().unwrap_or_default());
+}
+
 fn cursor_is_empty_window(path: &Path) -> bool {
     let mut previous = None;
     for component in path.components() {
@@ -172,28 +219,44 @@ fn count_session_dirs_in_roots(
     codex_home: &Path,
     codebuddy_home: &Path,
 ) -> Vec<SessionDirStat> {
-    [
+    let mut roots = vec![
         (AGENT_CLAUDE, home.join(".claude/projects")),
         (AGENT_CODEX, codex_home.join("sessions")),
         (AGENT_GEMINI, home.join(".gemini/tmp")),
         (AGENT_CURSOR, home.join(".cursor/projects")),
         (AGENT_CODEBUDDY, codebuddy_home.join("projects")),
-    ]
-    .into_iter()
-    .filter_map(|(agent, dir)| {
-        let (mut sessions, mut bytes) = (0usize, 0u64);
-        walk_agent_files(agent, &dir, &mut |_, meta| {
-            sessions += 1;
-            bytes += meta.len();
-        });
-        (sessions > 0).then_some(SessionDirStat {
-            agent,
-            dir,
-            sessions,
-            bytes,
+    ];
+    roots.extend(
+        antigravity_roots(home)
+            .into_iter()
+            .map(|root| (AGENT_ANTIGRAVITY, root)),
+    );
+    roots
+        .into_iter()
+        .filter_map(|(agent, dir)| {
+            let (mut sessions, mut bytes) = (0usize, 0u64);
+            // An Antigravity conversation can have both transcript.jsonl and
+            // transcript_full.jsonl; discovery keeps one, so count it once.
+            let mut antigravity_ids = BTreeSet::new();
+            walk_agent_files(agent, &dir, &mut |path, meta| {
+                bytes += meta.len();
+                if agent == AGENT_ANTIGRAVITY {
+                    if let Some(id) = antigravity_session_id(path) {
+                        if !antigravity_ids.insert(id) {
+                            return;
+                        }
+                    }
+                }
+                sessions += 1;
+            });
+            (sessions > 0).then_some(SessionDirStat {
+                agent,
+                dir,
+                sessions,
+                bytes,
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 pub fn session_candidate_from_path(path: &Path) -> Option<SessionCandidate> {
@@ -251,6 +314,8 @@ fn parse_session_impl(
         parse_gemini_json(path, updated, content)
     } else if agent == AGENT_CURSOR {
         parse_cursor_jsonl(path, updated, content, cursor_children)
+    } else if agent == AGENT_ANTIGRAVITY {
+        parse_antigravity_jsonl(path, updated, content)
     } else if agent == AGENT_CODEBUDDY {
         parse_codebuddy_jsonl(path, updated, content)
     } else {
@@ -292,6 +357,8 @@ pub fn agent_source_for_path(path: &Path) -> Option<&'static str> {
         Some(AGENT_GEMINI)
     } else if value.contains("/.cursor/") && is_cursor_transcript(path) {
         Some(AGENT_CURSOR)
+    } else if is_antigravity_transcript(path) {
+        Some(AGENT_ANTIGRAVITY)
     } else if is_codebuddy_project_transcript(path) {
         Some(AGENT_CODEBUDDY)
     } else {
@@ -337,6 +404,9 @@ pub fn fixture_session_path(agent: &str, home: &Path) -> Option<PathBuf> {
         AGENT_CURSOR => {
             Some(home.join(".cursor/projects/test/agent-transcripts/session/session.jsonl"))
         }
+        AGENT_ANTIGRAVITY => Some(home.join(
+            ".gemini/antigravity-cli/brain/test-session/.system_generated/logs/transcript.jsonl",
+        )),
         AGENT_CODEBUDDY => Some(home.join(".codebuddy/projects/test/session.jsonl")),
         _ => None,
     }
@@ -1775,6 +1845,145 @@ fn parse_gemini_json(path: &Path, updated: SystemTime, content: &str) -> Option<
     acc.finish_with_events(events)
 }
 
+fn parse_antigravity_jsonl(
+    path: &Path,
+    updated: SystemTime,
+    content: &str,
+) -> Option<AgentSession> {
+    let mut acc = SessionAccumulator::new(AGENT_ANTIGRAVITY, path, updated);
+    if let Some(id) = antigravity_session_id(path) {
+        acc.session_id = id.clone();
+        acc.conversation_id = Some(id);
+    }
+    let mut events = SessionEvents::default();
+    let mut current_prompt_index = 0usize;
+
+    for line in content.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line.trim()) else {
+            // Antigravity appends these files while a session is live. A torn
+            // final line should not hide the rest of the conversation.
+            continue;
+        };
+        let timestamp = record
+            .get("created_at")
+            .or_else(|| record.get("timestamp"))
+            .and_then(Value::as_str)
+            .and_then(parse_ts_ms);
+        if let Some(ts_ms) = timestamp {
+            let ts_ms = u64::try_from(ts_ms).ok();
+            acc.start_timestamp_ms = acc.start_timestamp_ms.or(ts_ms);
+            acc.end_timestamp_ms = ts_ms.or(acc.end_timestamp_ms);
+            acc.duration_ms = acc
+                .start_timestamp_ms
+                .zip(acc.end_timestamp_ms)
+                .map(|(start, end)| end.saturating_sub(start))
+                .unwrap_or_default();
+        }
+        if let Some(created_at) = record.get("created_at").and_then(Value::as_str) {
+            acc.last_message_at = Some(created_at.to_string());
+        }
+        if acc.cwd.is_none() {
+            acc.cwd =
+                antigravity_string_field(&record, &["cwd", "Cwd", "working_directory", "workdir"]);
+        }
+        if acc.model.is_none() {
+            acc.model = antigravity_string_field(&record, &["model", "model_name"]);
+        }
+
+        match record.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => {
+                let Some(text) = record
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .and_then(antigravity_user_text)
+                else {
+                    continue;
+                };
+                if acc.prompt_preview.is_none() {
+                    acc.prompt_preview = Some(truncate_clean(&text, 180));
+                }
+                current_prompt_index = events.upsert_prompt(timestamp, &text, Vec::new());
+            }
+            Some("PLANNER_RESPONSE") => {
+                if let Some(text) = record
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .and_then(clean_prompt_text)
+                {
+                    events.llm_responses.push(LlmResponse {
+                        ts_ms: timestamp,
+                        prompt_index: current_prompt_index,
+                        model: acc
+                            .model
+                            .clone()
+                            .unwrap_or_else(|| AGENT_ANTIGRAVITY.to_string()),
+                        source_id: record
+                            .get("step_index")
+                            .map(Value::to_string)
+                            .unwrap_or_default(),
+                        text_hash: short_hash(&text, 12),
+                        text: text.clone(),
+                        preview: truncate_clean(&text, 180),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_tokens: 0,
+                        total_tokens: 0,
+                        tag: String::new(),
+                        response_phase: "assistant_message".to_string(),
+                        skill: String::new(),
+                        task_path: Vec::new(),
+                    });
+                }
+
+                for call in record
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(name) = call.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let input = antigravity_tool_input(
+                        call.get("args")
+                            .or_else(|| call.get("arguments"))
+                            .or_else(|| call.get("input"))
+                            .unwrap_or(&Value::Null),
+                    );
+                    if acc.cwd.is_none() {
+                        acc.cwd = antigravity_string_field(
+                            &input,
+                            &["cwd", "Cwd", "working_directory", "workdir"],
+                        );
+                    }
+                    acc.add_tool(name);
+                    let call_id = call
+                        .get("id")
+                        .or_else(|| call.get("call_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let tool = tool_event_from_input(
+                        acc.cwd.as_deref(),
+                        timestamp,
+                        current_prompt_index,
+                        name,
+                        &input,
+                        call_id,
+                        Vec::new(),
+                    );
+                    for path in &tool.paths {
+                        acc.add_file(&path.path);
+                    }
+                    events.tools.push(tool);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    acc.finish_with_events(events)
+}
+
 fn read_cursor_subagents(path: &Path) -> Vec<(PathBuf, String)> {
     let Some(dir) = path.parent().map(|parent| parent.join("subagents")) else {
         return Vec::new();
@@ -2310,6 +2519,58 @@ fn walk_agent_files(agent: &'static str, dir: &Path, f: &mut dyn FnMut(&Path, &f
     }
 }
 
+/// `brain` directories of the installed Antigravity variants (`antigravity`,
+/// `antigravity-cli`, `Antigravity IDE`, ...). The names are read from disk
+/// rather than guessed: on a case-insensitive filesystem `antigravity` and
+/// `Antigravity` are one directory and must be walked once.
+fn antigravity_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = fs::read_dir(home.join(".gemini"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| is_antigravity_dir_name(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path().join("brain"))
+        .collect::<Vec<_>>();
+    roots.sort();
+    roots
+}
+
+fn is_antigravity_dir_name(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("antigravity")
+}
+
+fn is_antigravity_transcript(path: &Path) -> bool {
+    antigravity_session_id(path).is_some()
+}
+
+/// Conversation id of
+/// `.gemini/<antigravity*>/brain/<id>/.system_generated/logs/transcript[_full].jsonl`,
+/// or `None` for any other path.
+fn antigravity_session_id(path: &Path) -> Option<String> {
+    let value = normalize_path_text(&path.to_string_lossy());
+    let parts = value.split('/').collect::<Vec<_>>();
+    let [
+        ..,
+        gemini,
+        variant,
+        brain,
+        id,
+        generated,
+        logs,
+        "transcript.jsonl" | "transcript_full.jsonl",
+    ] = parts.as_slice()
+    else {
+        return None;
+    };
+    (*gemini == ".gemini"
+        && is_antigravity_dir_name(variant)
+        && *brain == "brain"
+        && !id.is_empty()
+        && *generated == ".system_generated"
+        && *logs == "logs")
+        .then(|| id.to_string())
+}
+
 fn is_agent_session_file(path: &Path) -> bool {
     agent_source_for_path(path).is_some()
 }
@@ -2329,6 +2590,7 @@ fn is_agent_file_for(agent: &str, path: &Path) -> bool {
                 && normalized.contains("/chats/")
         }
         AGENT_CURSOR => is_cursor_parent_transcript(path),
+        AGENT_ANTIGRAVITY => is_antigravity_transcript(path),
         AGENT_CODEBUDDY => is_codebuddy_walk_file(path),
         _ => false,
     }
@@ -2514,7 +2776,10 @@ fn tool_event_from_input(
 
 fn extract_tool_paths(name: &str, input: &Value, command: &str, effect: &str) -> Vec<ToolPath> {
     let lower = name.to_ascii_lowercase();
-    let is_shell = lower.contains("bash") || lower.contains("exec") || lower.contains("shell");
+    let is_shell = lower.contains("bash")
+        || lower.contains("exec")
+        || lower.contains("shell")
+        || lower == "run_command";
     let default_access = if lower.contains("read")
         || lower.contains("grep")
         || lower.contains("glob")
@@ -3385,6 +3650,56 @@ fn command_from_tool_input(input: &Value) -> String {
     }
 }
 
+fn antigravity_string_field(value: &Value, keys: &[&str]) -> Option<String> {
+    let object = value.as_object()?;
+    keys.iter().find_map(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn antigravity_user_text(content: &str) -> Option<String> {
+    let request = content
+        .find("<USER_REQUEST>")
+        .and_then(|start| {
+            let start = start + "<USER_REQUEST>".len();
+            let end = content[start..]
+                .find("</USER_REQUEST>")
+                .map(|offset| start + offset)?;
+            Some(&content[start..end])
+        })
+        .unwrap_or(content);
+    clean_prompt_text(request)
+}
+
+fn antigravity_tool_input(value: &Value) -> Value {
+    let mut input = parse_tool_args(value);
+    let Some(object) = input.as_object_mut() else {
+        return input;
+    };
+
+    for (target, aliases) in [
+        (
+            "command",
+            &["Command", "command", "CommandLine", "command_line"][..],
+        ),
+        ("cwd", &["Cwd", "cwd"][..]),
+        ("file_path", &["TargetFile", "target_file", "file_path"][..]),
+        ("text", &["CodeContent", "code_content", "text"][..]),
+    ] {
+        if object.contains_key(target) {
+            continue;
+        }
+        if let Some(value) = aliases.iter().find_map(|key| object.get(*key).cloned()) {
+            object.insert(target.to_string(), value);
+        }
+    }
+    input
+}
+
 fn parse_tool_args(value: &Value) -> Value {
     if let Some(text) = value.as_str() {
         serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!({ "text": text }))
@@ -3444,7 +3759,10 @@ fn explicit_exit_codes(output: &str) -> Vec<i32> {
 
 pub fn tool_category(name: &str, command: &str) -> String {
     let n = name.to_ascii_lowercase();
-    if n.ends_with("exec_command") || n.ends_with("shell_command") || n == "bash" || n == "shell" {
+    if n.ends_with("exec_command")
+        || n.ends_with("shell_command")
+        || ["bash", "shell", "run_command"].contains(&n.as_str())
+    {
         "shell"
     } else if [
         "apply_patch",
@@ -4958,6 +5276,129 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_transcript_extracts_native_steps() {
+        let path = PathBuf::from(
+            "/home/dev/.gemini/antigravity-cli/brain/conv-123/.system_generated/logs/transcript.jsonl",
+        );
+        let content = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-06-28T10:04:18Z","content":"<USER_REQUEST>build the fixture</USER_REQUEST><ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>"}"#,
+            "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-06-28T10:04:20Z","tool_calls":[{"name":"write_to_file","args":{"TargetFile":"/repo/hello.txt","CodeContent":"hello","Cwd":"/repo"}}]}"#,
+            "\nnot json\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-06-28T10:04:25Z","content":"done","model":"gemini-3.1-pro"}"#,
+        );
+
+        let session = parse_session_content(AGENT_ANTIGRAVITY, &path, UNIX_EPOCH, content)
+            .expect("Antigravity session");
+        assert_eq!(session.session_id, "conv-123");
+        assert_eq!(session.conversation_id.as_deref(), Some("conv-123"));
+        assert_eq!(session.cwd.as_deref(), Some("/repo"));
+        assert_eq!(session.prompt_preview.as_deref(), Some("build the fixture"));
+        assert_eq!(session.model.as_deref(), Some("gemini-3.1-pro"));
+        assert_eq!(session.tools.get("write_to_file"), Some(&1));
+        assert_eq!(session.files.get("/repo/hello.txt"), Some(&1));
+        assert_eq!(session.events.prompts.len(), 1);
+        assert_eq!(session.events.llm_responses.len(), 1);
+    }
+
+    #[test]
+    fn antigravity_discovery_accepts_cli_and_ide_layouts() {
+        let cli = PathBuf::from(
+            "/home/dev/.gemini/antigravity-cli/brain/one/.system_generated/logs/transcript.jsonl",
+        );
+        let ide = PathBuf::from(
+            "/home/dev/.gemini/Antigravity IDE/brain/two/.system_generated/logs/transcript_full.jsonl",
+        );
+        let gemini = PathBuf::from("/home/dev/.gemini/tmp/chats/session.json");
+
+        assert_eq!(agent_source_for_path(&cli), Some(AGENT_ANTIGRAVITY));
+        assert_eq!(agent_source_for_path(&ide), Some(AGENT_ANTIGRAVITY));
+        assert_eq!(agent_source_for_path(&gemini), Some(AGENT_GEMINI));
+        assert_eq!(antigravity_session_id(&ide), Some("two".to_string()));
+    }
+
+    #[test]
+    fn antigravity_run_command_maps_command_line() {
+        let path = PathBuf::from(
+            "/home/dev/.gemini/antigravity-cli/brain/conv-run/.system_generated/logs/transcript.jsonl",
+        );
+        let content = concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-06-28T10:04:18Z","content":"<USER_REQUEST>run the tests</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-06-28T10:04:20Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test -p agent-session","Cwd":"/repo"}}]}"#,
+        );
+
+        let session = parse_session_content(AGENT_ANTIGRAVITY, &path, UNIX_EPOCH, content)
+            .expect("Antigravity session");
+        assert_eq!(session.tools.get("run_command"), Some(&1));
+        assert_eq!(session.events.tools.len(), 1);
+        let tool = &session.events.tools[0];
+        assert_eq!(tool.command, "cargo test -p agent-session");
+        assert_eq!(tool.category, "shell");
+        assert_eq!(tool.command_name, "cargo");
+        assert_eq!(tool.process_chain, ["cargo"]);
+        assert_eq!(tool.effect, "test");
+    }
+
+    #[test]
+    fn antigravity_run_command_records_touched_paths() {
+        let path = PathBuf::from(
+            "/home/dev/.gemini/antigravity/brain/conv-rm/.system_generated/logs/transcript.jsonl",
+        );
+        let content = r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-06-28T10:04:20Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"rm build/out.log","Cwd":"/repo"}}]}"#;
+
+        let session = parse_session_content(AGENT_ANTIGRAVITY, &path, UNIX_EPOCH, content)
+            .expect("Antigravity session");
+        let paths = &session.events.tools[0].paths;
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].path, "/repo/build/out.log");
+        assert_eq!(paths[0].access, "delete");
+    }
+
+    #[test]
+    fn antigravity_ids_survive_a_brain_directory_above_the_profile() {
+        let logs = "/home/brain/.gemini/antigravity/brain/conv-9/.system_generated/logs";
+        assert_eq!(
+            antigravity_session_id(&Path::new(logs).join("transcript.jsonl")),
+            Some("conv-9".to_string())
+        );
+    }
+
+    #[test]
+    fn antigravity_session_with_both_transcripts_counts_once() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "agentsight-antigravity-home-{}-{unique}",
+            std::process::id()
+        ));
+        let home = root.join("profile");
+        // `Antigravity` names this same directory on macOS and Windows, so the
+        // conversation must not be counted under a second root there either.
+        let logs = home.join(".gemini/antigravity/brain/conv-1/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let line = r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-06-28T10:04:18Z","content":"<USER_REQUEST>hi</USER_REQUEST>"}"#;
+        fs::write(logs.join("transcript.jsonl"), line).unwrap();
+        fs::write(logs.join("transcript_full.jsonl"), line).unwrap();
+
+        let candidates =
+            discover_session_files_in_roots(&home, &home.join(".codex"), &home.join(".codebuddy"));
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, logs.join("transcript_full.jsonl"));
+
+        let stats =
+            count_session_dirs_in_roots(&home, &home.join(".codex"), &home.join(".codebuddy"));
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].agent, AGENT_ANTIGRAVITY);
+        assert_eq!(stats[0].sessions, 1);
+        assert_eq!(stats[0].bytes, 2 * line.len() as u64);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn native_windows_session_paths_classify() {
         assert_eq!(
             agent_source_for_path(Path::new(
@@ -4986,6 +5427,15 @@ mod tests {
                 r"C:\Users\dev\.codebuddy\projects\repo\a945feca-2398-4a70-87cb-dbfa58c57f2e.jsonl"
             )),
             Some(AGENT_CODEBUDDY)
+        );
+        let antigravity = Path::new(
+            r"C:\Users\dev\.gemini\Antigravity IDE\brain\conv-1\.system_generated\logs\transcript_full.jsonl",
+        );
+        assert_eq!(agent_source_for_path(antigravity), Some(AGENT_ANTIGRAVITY));
+        assert!(is_agent_file_for(AGENT_ANTIGRAVITY, antigravity));
+        assert_eq!(
+            antigravity_session_id(antigravity),
+            Some("conv-1".to_string())
         );
     }
 
