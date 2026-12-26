@@ -67,6 +67,25 @@ static void test_kernel_dev_number_decoding(void)
 		    "kernel device decoding retains all major/minor bits");
 }
 
+static void test_file_open_lost_delta(void)
+{
+	struct file_open_lost_delta delta = file_open_lost_delta(0, 0, 0, 0);
+	test_assert(delta.count == 0 && delta.recursion_misses == 0,
+		    "no file-open drops reports nothing");
+
+	delta = file_open_lost_delta(12, 5, 400, 100);
+	test_assert(delta.count == 7 && delta.recursion_misses == 300,
+		    "ring-buffer drops and recursion misses report separately");
+
+	delta = file_open_lost_delta(5, 5, 120, 100);
+	test_assert(delta.count == 0 && delta.recursion_misses == 20,
+		    "unrelated host recursion misses do not add to count");
+
+	delta = file_open_lost_delta(4, 9, 90, 100);
+	test_assert(delta.count == 0 && delta.recursion_misses == 0,
+		    "decreasing counters do not underflow");
+}
+
 static void print_test_summary(void)
 {
 	printf("\n" YELLOW "===== Test Summary =====" RESET "\n");
@@ -88,6 +107,7 @@ int main(void)
 	test_postprocess_full_command_without_arg_len();
 	test_postprocess_full_command_rejects_oversized_arg_len();
 	test_kernel_dev_number_decoding();
+	test_file_open_lost_delta();
 
 	print_test_summary();
 

@@ -2,6 +2,7 @@
 #ifndef __PROCESS_UTILS_H
 #define __PROCESS_UTILS_H
 
+#include <stdint.h>
 #include <string.h>
 #include <sys/types.h>
 
@@ -16,6 +17,30 @@ static inline unsigned int kernel_dev_major(unsigned int dev)
 static inline unsigned int kernel_dev_minor(unsigned int dev)
 {
 	return dev & ((1u << 20) - 1);
+}
+
+struct file_open_lost_delta {
+	uint64_t count;
+	uint64_t recursion_misses;
+};
+
+/*
+ * BPF recursion misses are per program: the kernel counts one whenever the
+ * program is already running on that CPU, including for opens outside the
+ * filter scope. Ring-buffer drops are only counted for in-scope opens, so
+ * report the two counters apart.
+ */
+static inline struct file_open_lost_delta file_open_lost_delta(
+	uint64_t dropped, uint64_t reported_dropped,
+	uint64_t misses, uint64_t reported_misses)
+{
+	struct file_open_lost_delta delta = { 0, 0 };
+
+	if (dropped > reported_dropped)
+		delta.count = dropped - reported_dropped;
+	if (misses > reported_misses)
+		delta.recursion_misses = misses - reported_misses;
+	return delta;
 }
 
 /*
