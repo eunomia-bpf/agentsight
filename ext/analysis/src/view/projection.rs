@@ -13,7 +13,7 @@ use crate::view::{
     CanonicalEvent, EventKind, body_json, extract_model, extract_token_usage,
     extract_token_usage_from_sse, normalize_event, provider_from_host,
 };
-use crate::view::{MaterializedView, PendingRequest};
+use crate::view::{MaterializedView, PendingRequest, StdioRequestKey};
 use serde_json::Value;
 
 const PENDING_REQUEST_TTL_MS: u64 = 5 * 60 * 1_000;
@@ -301,6 +301,8 @@ impl MaterializedView {
             .into_iter()
             .filter_map(|exchange_id| self.pending_by_exchange.remove(&exchange_id))
             .collect::<Vec<_>>();
+        self.pending_stdio_tools
+            .retain(|_, row| row.timestamp_ms >= cutoff);
         self.pending.retain(|_, requests| {
             while requests
                 .front()
@@ -590,7 +592,142 @@ impl MaterializedView {
 
     fn ingest_agent_specific_event(&mut self, event: &CanonicalEvent) -> ViewResult<()> {
         self.ingest_claude_telemetry(event)?;
-        self.ingest_gemini_stdio_stats(event)
+        self.ingest_gemini_stdio_stats(event)?;
+        self.ingest_mcp_stdio(event)
+    }
+
+    fn ingest_mcp_stdio(&mut self, event: &CanonicalEvent) -> ViewResult<()> {
+        if event.kind != EventKind::StdioRpc {
+            return Ok(());
+        }
+        let Some(payload) = event.attributes.get("rpc_payload") else {
+            return Ok(());
+        };
+        let rpc_kind = event
+            .attributes
+            .get("rpc_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let pid = event.pid.unwrap_or(0);
+        let direction = event
+            .attributes
+            .get("direction")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_ascii_uppercase();
+        let fd = event.attributes.get("fd").and_then(Value::as_i64);
+        let rpc_id = event
+            .attributes
+            .get("rpc_id")
+            .and_then(Value::as_str)
+            .or(event.request_id.as_deref());
+
+        if rpc_kind == "request" && event.method.as_deref() == Some("tools/call") {
+            let Some(tool_name) = event
+                .attributes
+                .get("rpc_tool_name")
+                .and_then(Value::as_str)
+                .or_else(|| payload.pointer("/params/name").and_then(Value::as_str))
+                .filter(|name| !name.is_empty())
+            else {
+                return Ok(());
+            };
+            let input = payload
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let key = rpc_id.map(|id| StdioRequestKey {
+                pid,
+                fd,
+                direction: direction.clone(),
+                rpc_id: id.to_string(),
+            });
+            let row = ToolCallRow {
+                // JSON-RPC ids restart with every connection, so the row is
+                // named after its request event, not after the id.
+                id: format!("mcp-stdio-{}", event.event_id),
+                session_id: None,
+                conversation_id: None,
+                timestamp_ms: event.timestamp_ms,
+                tool_name: Some(tool_name.to_string()),
+                tool_call_id: rpc_id.map(str::to_string),
+                start_timestamp_ms: Some(event.timestamp_ms),
+                end_timestamp_ms: None,
+                duration_ms: None,
+                status: Some("observed".to_string()),
+                input,
+                output: Value::Null,
+                related_pid: Some(pid),
+                related_event_id: Some(event.event_id.clone()),
+                view_source: "view".to_string(),
+                confidence: Some(0.9),
+            };
+            if let Some(key) = key {
+                self.pending_stdio_tools.insert(key, row.clone());
+            }
+            return self.emit_tool_call(row);
+        }
+
+        if matches!(rpc_kind, "response" | "error")
+            && let Some(rpc_id) = rpc_id
+            && let Some(mut row) = self.take_pending_stdio_tool(pid, &direction, rpc_id)
+        {
+            row.end_timestamp_ms = Some(event.timestamp_ms);
+            row.duration_ms = Some(event.timestamp_ms.saturating_sub(row.timestamp_ms));
+            let failed = rpc_kind == "error"
+                || payload.get("error").is_some()
+                || payload
+                    .pointer("/result/isError")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            row.status = Some(if failed { "failure" } else { "success" }.to_string());
+            row.output = payload
+                .get("result")
+                .or_else(|| payload.get("error"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            row.related_event_id = Some(event.event_id.clone());
+            return self.emit_tool_call(row);
+        }
+        Ok(())
+    }
+
+    fn take_pending_stdio_tool(
+        &mut self,
+        pid: u32,
+        direction: &str,
+        rpc_id: &str,
+    ) -> Option<ToolCallRow> {
+        // JSON-RPC ids are scoped to the sender, so on one process a response
+        // answers a request that travelled the other way (a server READs the
+        // request and WRITEs the response). A response in the same direction as
+        // a pending request is the peer answering one of its own requests that
+        // reuses the id, and must not complete the tool call.
+        let same_pid = self
+            .pending_stdio_tools
+            .keys()
+            .filter(|key| key.pid == pid && key.rpc_id == rpc_id && key.direction != direction)
+            .cloned()
+            .collect::<Vec<_>>();
+        if same_pid.len() == 1 {
+            return self.pending_stdio_tools.remove(&same_pid[0]);
+        }
+        if !same_pid.is_empty() {
+            // One process with several MCP peers (all-fds capture) reuses ids
+            // across its pipes, and no event says which pipes form a pair.
+            return None;
+        }
+        // A session-level stdio capture can observe the request in a client
+        // process and the response in the server process: both are WRITEs
+        // (or both READs) there. Fall back to the unique request id in another
+        // process seen in the same direction when the PIDs differ.
+        let other_pid = self
+            .pending_stdio_tools
+            .keys()
+            .filter(|key| key.pid != pid && key.rpc_id == rpc_id && key.direction == direction)
+            .cloned()
+            .collect::<Vec<_>>();
+        (other_pid.len() == 1).then(|| self.pending_stdio_tools.remove(&other_pid[0]))?
     }
 
     fn ingest_claude_telemetry(&mut self, event: &CanonicalEvent) -> ViewResult<()> {
@@ -1780,5 +1917,244 @@ mod tests {
             |row| row.http_exchange_id.as_deref() == Some("another-exchange")
                 && row.correlation_status.as_deref() == Some("unlinked")
         ));
+    }
+
+    fn mcp_stdio_rpc(timestamp: u64, pid: u32, direction: &str, payload: Value) -> Event {
+        let kind = if payload.get("method").is_some() {
+            "request"
+        } else {
+            "response"
+        };
+        let mut data = json!({
+            "direction": direction,
+            "fd": if direction == "READ" { 0 } else { 1 },
+            "data": payload.to_string(),
+            "rpc_kind": kind,
+            "rpc_id": payload["id"].to_string(),
+            "rpc_payload": payload.clone(),
+        });
+        if let Some(method) = payload.get("method") {
+            data["rpc_method"] = method.clone();
+        }
+        if let Some(name) = payload.pointer("/params/name") {
+            data["rpc_tool_name"] = name.clone();
+        }
+        Event::new_with_timestamp(timestamp, "stdio".to_string(), pid, "mcp".to_string(), data)
+    }
+
+    fn tools_call(id: u64) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": "echo", "arguments": {"text": "hi"}}})
+    }
+
+    fn tool_rows(view: &MaterializedView) -> Vec<ToolCallRow> {
+        view.export_snapshot(crate::model::SnapshotOptions { audit_limit: 100 })
+            .tool_calls
+    }
+
+    #[test]
+    fn mcp_stdio_reply_in_the_request_direction_does_not_complete_the_call() {
+        // The server READs tools/call id 7, then sends its own roots/list with
+        // id 7; the client's reply to that is also a READ on the server and
+        // must not complete the tool call. The server's WRITE of id 7 does.
+        let mut view = MaterializedView::new();
+        view.ingest_event(&mcp_stdio_rpc(1_000, 42, "READ", tools_call(7)))
+            .unwrap();
+        view.ingest_event(&mcp_stdio_rpc(
+            1_005,
+            42,
+            "READ",
+            json!({"jsonrpc": "2.0", "id": 7, "result": {"roots": []}}),
+        ))
+        .unwrap();
+        assert_eq!(tool_rows(&view)[0].status.as_deref(), Some("observed"));
+
+        view.ingest_event(&mcp_stdio_rpc(
+            1_020,
+            42,
+            "WRITE",
+            json!({"jsonrpc": "2.0", "id": 7, "result": {"content": []}}),
+        ))
+        .unwrap();
+        let rows = tool_rows(&view);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status.as_deref(), Some("success"));
+        assert_eq!(rows[0].duration_ms, Some(20));
+        assert_eq!(rows[0].output, json!({"content": []}));
+    }
+
+    #[test]
+    fn mcp_stdio_response_from_another_process_completes_in_the_same_direction() {
+        // Client pid 10 WRITEs the request, server pid 20 WRITEs the response.
+        let mut view = MaterializedView::new();
+        view.ingest_event(&mcp_stdio_rpc(1_000, 10, "WRITE", tools_call(1)))
+            .unwrap();
+        view.ingest_event(&mcp_stdio_rpc(
+            1_002,
+            20,
+            "READ",
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"roots": []}}),
+        ))
+        .unwrap();
+        assert_eq!(tool_rows(&view)[0].status.as_deref(), Some("observed"));
+
+        view.ingest_event(&mcp_stdio_rpc(
+            1_010,
+            20,
+            "WRITE",
+            json!({"jsonrpc": "2.0", "id": 1, "result": {}}),
+        ))
+        .unwrap();
+        assert_eq!(tool_rows(&view)[0].status.as_deref(), Some("success"));
+    }
+
+    fn tool_result(id: u64, text: &str) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "result": {"content": text}})
+    }
+
+    #[test]
+    fn mcp_stdio_reused_request_id_keeps_both_calls() {
+        let mut view = MaterializedView::new();
+        for (start, text) in [(1_000, "first"), (2_000, "second")] {
+            view.ingest_event(&mcp_stdio_rpc(start, 42, "READ", tools_call(1)))
+                .unwrap();
+            view.ingest_event(&mcp_stdio_rpc(
+                start + 10,
+                42,
+                "WRITE",
+                tool_result(1, text),
+            ))
+            .unwrap();
+        }
+
+        let mut rows = tool_rows(&view);
+        rows.sort_by_key(|row| row.timestamp_ms);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].output["content"], "first");
+        assert_eq!(rows[1].output["content"], "second");
+        assert!(rows.iter().all(|row| row.duration_ms == Some(10)));
+    }
+
+    #[test]
+    fn mcp_stdio_same_id_on_two_servers_pairs_with_its_own_response() {
+        let mut view = MaterializedView::new();
+        for (timestamp, pid) in [(1_000, 42), (1_001, 43)] {
+            view.ingest_event(&mcp_stdio_rpc(timestamp, pid, "READ", tools_call(1)))
+                .unwrap();
+        }
+        for (timestamp, pid, text) in [(1_010, 43, "from 43"), (1_020, 42, "from 42")] {
+            view.ingest_event(&mcp_stdio_rpc(
+                timestamp,
+                pid,
+                "WRITE",
+                tool_result(1, text),
+            ))
+            .unwrap();
+        }
+
+        let rows = tool_rows(&view);
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let pid = row.related_pid.unwrap();
+            assert_eq!(row.output["content"], format!("from {pid}"));
+        }
+    }
+
+    #[test]
+    fn mcp_stdio_same_id_on_two_fds_of_one_client_is_not_guessed() {
+        // With --stdio-all-fds a client's pipes to two servers share its PID,
+        // and nothing in the capture says which pipes belong together.
+        let mut view = MaterializedView::new();
+        for (timestamp, fd) in [(1_000, 20), (1_001, 30)] {
+            let mut request = mcp_stdio_rpc(timestamp, 10, "WRITE", tools_call(1));
+            request.data["fd"] = json!(fd);
+            view.ingest_event(&request).unwrap();
+        }
+        let mut response = mcp_stdio_rpc(1_010, 10, "READ", tool_result(1, "from the first"));
+        response.data["fd"] = json!(21);
+        view.ingest_event(&response).unwrap();
+
+        let rows = tool_rows(&view);
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|row| row.status.as_deref() == Some("observed"))
+        );
+    }
+
+    #[test]
+    fn mcp_stdio_pending_call_expires_with_the_request_ttl() {
+        // A response over stdiocap's capture size arrives truncated and is
+        // never parsed, so its request must not stay pending forever.
+        let mut view = MaterializedView::new();
+        view.ingest_event(&mcp_stdio_rpc(1_000, 42, "READ", tools_call(9)))
+            .unwrap();
+        assert_eq!(view.pending_stdio_tools.len(), 1);
+
+        let later = 1_000 + PENDING_REQUEST_TTL_MS + 1;
+        view.ingest_event(&mcp_stdio_rpc(
+            later,
+            42,
+            "WRITE",
+            json!({"jsonrpc": "2.0", "id": 9, "result": {}}),
+        ))
+        .unwrap();
+        assert!(view.pending_stdio_tools.is_empty());
+        assert_eq!(tool_rows(&view)[0].status.as_deref(), Some("observed"));
+    }
+
+    #[test]
+    fn mcp_stdio_tools_call_becomes_a_completed_tool_row() {
+        let mut view = MaterializedView::new();
+        let request = Event::new_with_timestamp(
+            1_000,
+            "stdio".to_string(),
+            42,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "READ",
+                "fd": 0,
+                "data": "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\"}",
+                "rpc_kind": "request",
+                "rpc_method": "tools/call",
+                "rpc_id": "7",
+                "rpc_tool_name": "echo",
+                "rpc_payload": {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "echo", "arguments": {"text": "hello"}}
+                }
+            }),
+        );
+        let response = Event::new_with_timestamp(
+            1_025,
+            "stdio".to_string(),
+            42,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "WRITE",
+                "fd": 1,
+                "data": "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}",
+                "rpc_kind": "response",
+                "rpc_id": "7",
+                "rpc_payload": {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "result": {"content": [{"type": "text", "text": "echo:hello"}]}
+                }
+            }),
+        );
+
+        view.ingest_event(&request).expect("ingest MCP request");
+        view.ingest_event(&response).expect("ingest MCP response");
+        let snapshot = view.export_snapshot(crate::model::SnapshotOptions { audit_limit: 100 });
+
+        assert_eq!(snapshot.tool_calls.len(), 1);
+        let row = &snapshot.tool_calls[0];
+        assert_eq!(row.tool_name.as_deref(), Some("echo"));
+        assert_eq!(row.status.as_deref(), Some("success"));
+        assert_eq!(row.duration_ms, Some(25));
+        assert_eq!(row.output["content"][0]["text"], "echo:hello");
     }
 }
