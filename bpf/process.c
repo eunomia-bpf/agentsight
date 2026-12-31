@@ -106,6 +106,7 @@ static int g_exit_mem_fd = -1;
 static int g_file_open_dropped_fd = -1;
 static int g_file_open_prog_fd = -1;
 static uint64_t g_file_open_drops_reported;
+static uint64_t g_file_open_recursion_reported;
 static long page_size_kb;
 
 const char *argp_program_version = "process-tracer 1.0";
@@ -427,26 +428,40 @@ static void report_file_open_drops(void)
 	if (!counts)
 		return;
 	if (!bpf_map_lookup_elem(g_file_open_dropped_fd, &zero, counts)) {
-		uint64_t total = 0;
+		uint64_t dropped = 0;
+		uint64_t misses = 0;
+		bool have_misses = false;
 		for (int i = 0; i < ncpus; i++)
-			total += counts[i];
+			dropped += counts[i];
 		if (g_file_open_prog_fd >= 0) {
 			struct bpf_prog_info info = {};
 			uint32_t info_len = sizeof(info);
-			if (!bpf_prog_get_info_by_fd(g_file_open_prog_fd, &info, &info_len))
-				total += info.recursion_misses;
+			if (!bpf_prog_get_info_by_fd(g_file_open_prog_fd, &info, &info_len)) {
+				misses = info.recursion_misses;
+				have_misses = true;
+			}
 		}
-		if (total > g_file_open_drops_reported) {
+		struct file_open_lost_delta delta = file_open_lost_delta(
+			dropped, g_file_open_drops_reported, misses,
+			g_file_open_recursion_reported);
+		/* A recursion miss is counted for the whole program, including
+		 * opens outside the filter scope, so report it apart from the
+		 * scoped ring-buffer drops in `count`. */
+		if (delta.count || delta.recursion_misses) {
 			struct timespec now = {};
 			clock_gettime(CLOCK_BOOTTIME, &now);
 			uint64_t timestamp_ns = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
 			printf("{\"timestamp\":%llu,\"event\":\"FILE_OPEN_LOST\","
-			       "\"pid\":0,\"comm\":\"process\",\"count\":%llu}\n",
-				(unsigned long long)timestamp_ns,
-				(unsigned long long)(total - g_file_open_drops_reported));
+			       "\"pid\":0,\"comm\":\"process\",\"count\":%llu,"
+			       "\"recursion_misses\":%llu}\n",
+			       (unsigned long long)timestamp_ns,
+			       (unsigned long long)delta.count,
+			       (unsigned long long)delta.recursion_misses);
 			fflush(stdout);
-			g_file_open_drops_reported = total;
 		}
+		g_file_open_drops_reported = dropped;
+		if (have_misses)
+			g_file_open_recursion_reported = misses;
 	}
 	free(counts);
 }

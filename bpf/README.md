@@ -84,7 +84,9 @@ sudo ./process -m 0 --trace-net --heartbeat 5
 - Kernels without this hook or helper use the original syscall-entry path and
   60-second userspace aggregation. Those paths may be relative and failed opens
   can appear. The loader prints a fallback notice to stderr.
-- `FILE_OPEN_LOST` reports ring-buffer reservations and BPF recursion misses.
+- `FILE_OPEN_LOST` reports ring-buffer drops in `count` (in-scope opens) and BPF
+  recursion misses in `recursion_misses` (program-wide, including opens outside
+  the scope).
 
 **Network evidence (`--trace-net`):**
 - Existing `NET_BIND`, `NET_LISTEN`, and `NET_CONNECT` summaries remain available.
