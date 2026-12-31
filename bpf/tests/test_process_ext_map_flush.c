@@ -176,6 +176,34 @@ static void test_json_escape_empty_string(void)
 	test_assert(dst[0] == '\0', "empty input produces empty output");
 }
 
+static void test_json_escape_invalid_bytes(void)
+{
+	char dst[128];
+
+	json_escape("\r\b\f\001\177\377", dst, sizeof(dst));
+	test_assert(strcmp(dst, "\\r\\b\\f\\u0001\\u007f\\u00ff") == 0,
+		    "control characters and invalid bytes are escaped");
+	json_escape("a\xe4\xb8\xad\xf0\x9f\x98\x80", dst, sizeof(dst));
+	test_assert(strcmp(dst, "a\xe4\xb8\xad\xf0\x9f\x98\x80") == 0,
+		    "valid UTF-8 survives in the C locale");
+	json_escape("\xc0\x80\xed\xa0\x80\xf4\x90\x80\x80\xe4\xb8",
+		    dst, sizeof(dst));
+	test_assert(strcmp(dst, "\\u00c0\\u0080\\u00ed\\u00a0\\u0080"
+				"\\u00f4\\u0090\\u0080\\u0080\\u00e4\\u00b8") == 0,
+		    "overlong, surrogate, out-of-range and truncated UTF-8 escaped");
+	json_escape("a\xe4\xb8\xad", dst, 4);
+	test_assert(strcmp(dst, "a") == 0, "truncation preserves UTF-8 boundary");
+	json_escape("a\001z", dst, 7);
+	test_assert(strcmp(dst, "a") == 0, "truncation preserves escape boundary");
+	json_escape("\"z", dst, 2);
+	test_assert(dst[0] == '\0', "tiny destination stays valid");
+	json_escape("a", dst, 1);
+	test_assert(dst[0] == '\0', "one-byte destination stays valid");
+	dst[0] = 'X';
+	json_escape("a", dst, 0);
+	test_assert(dst[0] == 'X', "zero-length destination not written");
+}
+
 static void test_json_escape_truncation(void)
 {
 	printf("\n" BLUE "Testing json_escape() — truncation when dst is small:" RESET "\n");
@@ -693,6 +721,7 @@ int main(void)
 	test_json_escape_mixed();
 	test_json_escape_empty_string();
 	test_json_escape_truncation();
+	test_json_escape_invalid_bytes();
 
 	/* print_summary_json */
 	test_print_summary_json_basic_fields();
