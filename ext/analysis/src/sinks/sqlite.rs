@@ -589,6 +589,7 @@ impl SqliteStore {
                 argv: serde_json::from_str(&argv_json).unwrap_or_default(),
                 cwd: row.get(9)?,
                 exit_code: row.get::<_, Option<i64>>(10)?.map(|v| v as i32),
+                exit_signal: None,
                 status: row.get(11)?,
                 view_source: if has_view_source {
                     row.get::<_, Option<String>>(12)?

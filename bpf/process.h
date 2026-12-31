@@ -27,6 +27,7 @@ struct event {
 	int pid;
 	int ppid;
 	unsigned exit_code;
+	unsigned exit_signal;  /* signal that ended the process, 0 for a normal exit */
 	unsigned long long duration_ns;
 	unsigned long long timestamp_ns;
 	unsigned long long cgroup_id;
