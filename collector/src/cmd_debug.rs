@@ -144,7 +144,8 @@ enum DebugCommand {
         /// Maximum bytes captured per stdio event
         #[arg(long, default_value_t = 8192)]
         stdio_max_bytes: u32,
-        /// Process command filter (comma-separated list)
+        /// Process name filter (the kernel `comm`, comma-separated list), e.g. python3,node;
+        /// a name, not a command line
         #[arg(short = 'c', long)]
         comm: Option<String>,
         /// Process PID filter

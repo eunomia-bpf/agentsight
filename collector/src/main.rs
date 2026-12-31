@@ -277,7 +277,10 @@ enum Commands {
     /// Record a command, or attach to an already-running agent by command name or PID.
     /// Examples: sudo agentsight record -- claude     (or)  sudo agentsight record -c claude
     Record {
-        /// Process command filter, e.g. claude, codex, codebuddy, node, python
+        /// Process name filter (the kernel `comm`, at most 15 characters), e.g. claude,
+        /// codex, codebuddy, node, python3. This is the executable's name, not a command
+        /// line: `-c "python3 app.py"` matches nothing. To launch and trace a command,
+        /// use `record -- python3 app.py`.
         #[arg(short = 'c', long, conflicts_with = "pid")]
         comm: Option<String>,
         /// Process PID filter
