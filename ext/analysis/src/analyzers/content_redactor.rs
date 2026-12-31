@@ -404,11 +404,9 @@ fn collect_credential_uris(input: &str, mode: RedactionMode, out: &mut Vec<Candi
         "nats",
     ];
     let bytes = input.as_bytes();
-    let lower = input.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let Some(rel_sep) = lower[i..].find("://") else {
+        let Some(rel_sep) = input.as_bytes()[i..].windows(3).position(|w| w == b"://") else {
             break;
         };
         let sep = i + rel_sep;
@@ -416,7 +414,7 @@ fn collect_credential_uris(input: &str, mode: RedactionMode, out: &mut Vec<Candi
         for scheme in SCHEMES {
             // Compare the scheme on raw bytes so `sep - scheme.len()` cannot panic inside a preceding multi-byte UTF-8 char.
             if sep >= scheme.len()
-                && &lower_bytes[sep - scheme.len()..sep] == scheme.as_bytes()
+                && bytes[sep - scheme.len()..sep].eq_ignore_ascii_case(scheme.as_bytes())
             {
                 let start = sep - scheme.len();
                 let before_ok = !prev_byte(bytes, start)
@@ -717,6 +715,12 @@ fn collect_provider_api_keys(input: &str, mode: RedactionMode, out: &mut Vec<Can
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        // Every provider key starts with one of a few ASCII bytes; skip a
+        // position that cannot begin a prefix instead of trying every spec.
+        if !matches!(bytes[i], b's' | b'g' | b'A' | b'x' | b'h' | b'L') {
+            i += 1;
+            continue;
+        }
         let mut matched = None;
         for spec in SPECS {
             // Match the prefix on raw bytes so byte-stepped `i` cannot panic inside a multi-byte UTF-8 char.
@@ -877,14 +881,21 @@ fn collect_key_value_secrets(input: &str, mode: RedactionMode, out: &mut Vec<Can
 fn collect_auth_scheme_secrets(input: &str, mode: RedactionMode, out: &mut Vec<CandidateMatch>) {
     const SCHEMES: &[&str] = &["bearer", "basic"];
     let bytes = input.as_bytes();
-    let lower = input.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        // Both schemes begin with 'b'; case-fold just the candidate span.
+        if !bytes[i].eq_ignore_ascii_case(&b'b') {
+            i += 1;
+            continue;
+        }
         let mut matched_len = None;
         for scheme in SCHEMES {
-            // Match the auth-scheme prefix on raw bytes so byte-stepped `i` cannot panic off a char boundary.
-            if lower_bytes[i..].starts_with(scheme.as_bytes()) {
+            // Compare the scheme slice in place; `i` steps one byte at a time and
+            // never needs the whole input lowercased.
+            if bytes[i..]
+                .get(..scheme.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(scheme.as_bytes()))
+            {
                 let before_ok = !prev_byte(bytes, i).is_some_and(is_ascii_word_byte);
                 let after = i + scheme.len();
                 if before_ok
@@ -966,14 +977,23 @@ fn collect_named_key_secrets(input: &str, mode: RedactionMode, out: &mut Vec<Can
     ];
 
     let bytes = input.as_bytes();
-    let lower = input.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
+    let mut first_bytes = [false; 256];
+    for &(key, _) in KEYS {
+        first_bytes[key.as_bytes()[0] as usize] = true;
+    }
     let mut i = 0;
     while i < bytes.len() {
+        // Every key name is lowercase ASCII; skip positions that cannot start one.
+        if !first_bytes[bytes[i].to_ascii_lowercase() as usize] {
+            i += 1;
+            continue;
+        }
         let mut matched_key: Option<(usize, usize)> = None;
         for &(key, min_val_len) in KEYS {
-            // Match the key name on raw bytes so byte-stepped `i` cannot panic off a char boundary.
-            if lower_bytes[i..].starts_with(key.as_bytes())
+            // Compare in place (ASCII case-insensitive) so no lowercase copy is made.
+            if bytes[i..]
+                .get(..key.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(key.as_bytes()))
                 && !prev_byte(bytes, i).is_some_and(is_ascii_word_byte)
                 && !next_byte(bytes, i + key.len()).is_some_and(is_ascii_word_byte)
             {
@@ -1712,6 +1732,25 @@ mod tests {
         assert!(full.contains("’[REDACTED:provider_api_key]’"));
         assert!(full.contains("password=[REDACTED:key_value_secret]"));
         assert!(full.contains("postgres://alice:[REDACTED:credential_uri]@db.local/app"));
+    }
+
+    #[test]
+    fn redacts_case_insensitive_schemes_and_keys_without_lowercasing_the_input() {
+        let bearer = ["case_bearer_", "token_123456"].concat();
+        let secret = ["case_client_", "secret_987654"].concat();
+        let uri_pw = ["UriSecret", "Pw99"].concat();
+        let uri = format!("POSTGRES://alice:{uri_pw}@db.local/app");
+        let sample = format!("BEARER {bearer} Client_Secret={secret} {uri}");
+
+        let (preview, stats) = redact_text(&sample, RedactionMode::Preview);
+        assert!(preview.contains("BEARER case****3456"));
+        assert!(preview.contains("Client_Secret=cas****654"));
+        assert!(preview.contains("POSTGRES://alice:****@db.local/app"));
+        assert!(!preview.contains(&bearer));
+        assert!(!preview.contains(&secret));
+        assert!(!preview.contains(&uri_pw));
+        assert_eq!(stats.count(RedactionRule::KeyValueSecret), 2);
+        assert_eq!(stats.count(RedactionRule::CredentialUri), 1);
     }
 
     #[test]
