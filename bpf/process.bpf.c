@@ -472,6 +472,7 @@ int BPF_PROG(trace_file_open_exit, struct file *file)
 #include "process_ext/bpf_fs.h"
 #include "process_ext/bpf_write.h"
 #include "process_ext/bpf_net.h"
+#include "process_ext/bpf_dns.h"
 #include "process_ext/bpf_signals.h"
 #include "process_ext/bpf_mem.h"
 #include "process_ext/bpf_cow.h"
