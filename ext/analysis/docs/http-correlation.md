@@ -124,6 +124,23 @@ databases synthesize nulls for absent columns. OTel includes the corresponding
 evidence attributes when present. Existing request/response payloads remain
 unchanged; no historical rows are retrospectively re-correlated.
 
+## Rollback switch
+
+Connection-aware correlation is on by default. Setting
+`AGENTSIGHT_CORRELATION_V2=0` (also `false`, `off` or `no`) in the
+environment of the process that runs the analyzers turns it off for that
+process: every TLS event is treated as if it carried no transport identity,
+so it takes the legacy per-`(pid, tid)` path described above, including the
+raw SSE parsing used for rustls captures. Its evidence is labeled
+`legacy_pid_tid_single`, `inferred` and `correlation_version` 1, so rows
+written with the switch set are distinguishable from exact ones. The variable
+is read once per process; a warning is logged when it disables the path. It is
+meant for comparing results or working around a regression, not as a
+long-term mode: incremental SSE binding, HTTP/2 stream separation and
+connection close handling all depend on the transport identity it ignores.
+With `sudo`, pass it through, for example
+`sudo AGENTSIGHT_CORRELATION_V2=0 ./agentsight record -- <command>`.
+
 ## Limits
 
 This is passive reconstruction, not a full HTTP endpoint. Capture starting

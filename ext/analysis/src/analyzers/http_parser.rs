@@ -236,6 +236,12 @@ impl HTTPParser {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_correlation_v2(mut self, enabled: bool) -> Self {
+        self.registry.set_connection_aware(enabled);
+        self
+    }
+
     /// Disable raw data inclusion
     pub fn disable_raw_data(mut self) -> Self {
         self.include_raw_data = false;
