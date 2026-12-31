@@ -169,7 +169,7 @@ static bool codex_find_rustls_offsets(const char *binary_path,
 		close(fd);
 		return false;
 	}
-	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
 	if (data == MAP_FAILED) {
 		close(fd);
 		return false;
@@ -235,7 +235,7 @@ static bool codex_find_rustls_buffer_plaintext_v2_offsets(
 		close(fd);
 		return false;
 	}
-	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
 	if (data == MAP_FAILED) {
 		close(fd);
 		return false;
@@ -277,7 +277,7 @@ static bool codex_find_rustls_buffer_plaintext_offset(const char *binary_path,
 		close(fd);
 		return false;
 	}
-	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
 	if (data == MAP_FAILED) {
 		close(fd);
 		return false;
@@ -316,7 +316,7 @@ static bool grok_find_rustls_buffer_plaintext_offset(const char *binary_path,
 		close(fd);
 		return false;
 	}
-	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	data = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
 	if (data == MAP_FAILED) {
 		close(fd);
 		return false;
