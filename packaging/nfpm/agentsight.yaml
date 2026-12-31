@@ -1,0 +1,68 @@
+# nfpm configuration for the AgentSight .deb and .rpm packages.
+# Built by script/release/build_linux_packages.sh, which sets
+# PKG_ARCH and PKG_VERSION and runs nfpm from a staging directory that holds
+# the release binaries, completion scripts, LICENSE and README.md.
+name: agentsight
+arch: ${PKG_ARCH}
+platform: linux
+version: ${PKG_VERSION}
+release: 1
+section: utils
+priority: optional
+maintainer: eunomia-bpf <team@eunomia.dev>
+description: |
+  eBPF-based observability for AI agent sessions.
+  AgentSight captures prompts, responses, process trees, file and network
+  activity and token usage of AI agents at the kernel boundary, without
+  changes to the agents themselves.
+vendor: eunomia-bpf
+homepage: https://github.com/eunomia-bpf/agentsight
+license: MIT
+
+# The release binaries link only glibc (>= 2.34; newer symbols are weak),
+# libm and libgcc_s. The eBPF programs are embedded in the binary.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.34)
+      - libgcc-s1
+  rpm:
+    depends:
+      - glibc >= 2.34
+      - libgcc
+
+contents:
+  - src: agentsight
+    dst: /usr/bin/agentsight
+    file_info:
+      mode: 0755
+  - src: agentpprof
+    dst: /usr/bin/agentpprof
+    file_info:
+      mode: 0755
+  - src: completions/agentsight.bash
+    dst: /usr/share/bash-completion/completions/agentsight
+    file_info:
+      mode: 0644
+  - src: completions/_agentsight
+    dst: /usr/share/zsh/vendor-completions/_agentsight
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: completions/_agentsight
+    dst: /usr/share/zsh/site-functions/_agentsight
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: completions/agentsight.fish
+    dst: /usr/share/fish/vendor_completions.d/agentsight.fish
+    file_info:
+      mode: 0644
+  - src: LICENSE
+    dst: /usr/share/doc/agentsight/LICENSE
+    file_info:
+      mode: 0644
+  - src: README.md
+    dst: /usr/share/doc/agentsight/README.md
+    file_info:
+      mode: 0644
