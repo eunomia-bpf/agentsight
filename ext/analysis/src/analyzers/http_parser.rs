@@ -759,8 +759,12 @@ impl HTTPParser {
             return terminal_events;
         }
 
+        let h1_active = self
+            .http1
+            .get(&connection.id)
+            .is_some_and(|state| connection.exact || state.has_in_flight());
         let h2_active = self.http2.contains_key(&connection.id);
-        if h2_active || looks_like_http2_bytes(&data_bytes) {
+        if h2_active || (!h1_active && looks_like_http2_bytes(&data_bytes)) {
             let state = self.http2.entry(connection.id.clone()).or_default();
             if let Some(events) =
                 state.handle_event(&connection, &event, &data_bytes, self.include_raw_data)
@@ -877,6 +881,17 @@ const TRUNCATION_CLOSED_CHUNKED: &str = "closed_before_last_chunk";
 const TRUNCATION_CLOSED_CONTENT_LENGTH: &str = "closed_before_content_length";
 
 impl HTTP1ConnectionState {
+    fn has_in_flight(&self) -> bool {
+        !self.request_buffer.is_empty()
+            || !self.response_buffer.is_empty()
+            || self.request_skip > 0
+            || self.response_skip > 0
+            || self.request_chunked_skip.is_some()
+            || self.response_chunked_skip.is_some()
+            || self.request_sse.is_some()
+            || self.response_sse.is_some()
+    }
+
     fn handle_event(
         &mut self,
         connection: &ConnectionIdentity,
@@ -994,15 +1009,16 @@ impl HTTP1ConnectionState {
         }
 
         // A recognizable new start resynchronizes an unframed/garbled buffer,
-        // but never discard an incomplete Content-Length or chunked message
+        // but never discard a valid incomplete Content-Length or chunked message
         // whose body fragment happens to begin with an HTTP-looking line.
         if sse.is_none()
             && looks_like_http1_start(bytes)
             && !buffer.is_empty()
-            && !matches!(
-                http1_partial_framing(buffer),
-                PartialFraming::ContentLength { .. } | PartialFraming::Chunked { .. }
-            )
+            && !(looks_like_http1_start(buffer)
+                && matches!(
+                    http1_partial_framing(buffer),
+                    PartialFraming::ContentLength { .. } | PartialFraming::Chunked { .. }
+                ))
         {
             buffer.clear();
             metadata.fragments.clear();
@@ -1076,7 +1092,8 @@ impl HTTP1ConnectionState {
                     // it, like a message that is still being received.
                     let retained = &buffer[..MAX_HTTP1_BUFFER_BYTES];
                     let truncated_message = truncated_http1_message(retained);
-                    let message_event = event_with_consumed_metadata(event, metadata, consumed);
+                    let message_event =
+                        event_with_consumed_metadata(event, metadata, consumed, false);
                     if let Some((message, body_captured_bytes)) = truncated_message {
                         outcome.events.push(emit_http1_message(
                             tid,
@@ -1099,7 +1116,8 @@ impl HTTP1ConnectionState {
                     message, consumed, ..
                 } => {
                     buffer.drain(..consumed);
-                    let message_event = event_with_consumed_metadata(event, metadata, consumed);
+                    let message_event =
+                        event_with_consumed_metadata(event, metadata, consumed, false);
                     outcome.events.push(emit_http1_message(
                         tid,
                         *message,
@@ -1136,6 +1154,9 @@ impl HTTP1ConnectionState {
             // The response headers have already been consumed. Do not feed
             // its remaining body to the ordinary HTTP message scanner.
             metadata.consume(buffer.len(), &mut stream.metadata);
+            if truncated && bytes.is_empty() {
+                stream.metadata.capture.observe_event(event);
+            }
             outcome.events.push(stream.event(
                 event,
                 tid,
@@ -1183,7 +1204,8 @@ impl HTTP1ConnectionState {
         };
         let retained = &buffer[..have.min(MAX_HTTP1_BUFFER_BYTES)];
         if let Some((message, body_captured_bytes)) = truncated_http1_message(retained) {
-            let message_event = event_with_consumed_metadata(event, metadata, have);
+            let message_event =
+                event_with_consumed_metadata(event, metadata, have, truncated && bytes.is_empty());
             outcome.events.push(emit_http1_message(
                 tid,
                 message,
@@ -1226,8 +1248,6 @@ impl HTTP1ConnectionState {
     }
 }
 
-/// Merge the capture metadata of the fragments making up the first `consumed`
-/// buffered bytes into a copy of `event`.
 #[allow(clippy::too_many_arguments)]
 fn emit_http1_message(
     tid: u64,
@@ -1260,13 +1280,21 @@ fn emit_http1_message(
     )
 }
 
+/// Merge the capture metadata of the fragments making up the first `consumed`
+/// buffered bytes into a copy of `event`. When `observe_trigger_event` is true
+/// (e.g. a zero-byte `data: null` truncated record), also observe `event` itself
+/// so its capture loss fields are preserved.
 fn event_with_consumed_metadata(
     event: &Event,
     metadata: &mut FragmentBuffer,
     consumed: usize,
+    observe_trigger_event: bool,
 ) -> Event {
     let mut capture = MessageMetadata::default();
     metadata.consume(consumed, &mut capture);
+    if observe_trigger_event {
+        capture.capture.observe_event(event);
+    }
     let mut message_event = event.clone();
     message_event.data.as_object_mut().unwrap().extend(
         serde_json::to_value(capture.capture.finish())
@@ -5889,5 +5917,49 @@ Content-Length: {}\r\n\r\n{body}",
             parsed[0].data["body"].as_str(),
             Some(std::str::from_utf8(body).unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn garbage_prefixed_content_length_still_resyncs_on_new_http1_start() {
+        let output = run_parser(vec![
+            ssl_event_legacy(1, "WRITE/SEND", b"garbage\r\nContent-Length: 999\r\n\r\n".to_vec()),
+            ssl_event_legacy(2, "WRITE/SEND", b"GET /resynced HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()),
+        ])
+        .await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 1, "{output:#?}");
+        assert_eq!(parsed[0].data["path"], "/resynced");
+    }
+
+    #[tokio::test]
+    async fn http1_body_starting_with_h2_preface_prefix_is_not_hijacked_to_http2() {
+        let head = b"POST /v1/chat HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n";
+        let output = run_parser(vec![
+            ssl_event(1, "WRITE/SEND", head.to_vec()),
+            ssl_event(2, "WRITE/SEND", b"P".to_vec()),
+            ssl_event(3, "WRITE/SEND", b"ING".to_vec()),
+        ])
+        .await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 1, "{output:#?}");
+        assert_eq!(parsed[0].data["protocol"], "HTTP/1.1");
+        assert_eq!(parsed[0].data["body"], "PING");
+    }
+
+    #[tokio::test]
+    async fn null_truncated_ssl_record_preserves_loss_metadata_on_partial_http1_message() {
+        let head = b"POST /v1/big HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\npart";
+        let mut lost = ssl_event(2, "WRITE/SEND", Vec::new());
+        lost.data["data"] = serde_json::Value::Null;
+        lost.data["len"] = serde_json::json!(96);
+        lost.data["truncated"] = serde_json::json!(true);
+        lost.data["bytes_lost"] = serde_json::json!(96);
+
+        let output = run_parser(vec![ssl_event(1, "WRITE/SEND", head.to_vec()), lost]).await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 1, "{output:#?}");
+        assert_eq!(parsed[0].data["body_truncated"], true);
+        assert_eq!(parsed[0].data["capture_truncated"], true);
+        assert_eq!(parsed[0].data["capture_bytes_lost"], 96);
     }
 }

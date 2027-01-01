@@ -73,16 +73,82 @@ struct ChunkDecoders {
     next_seq: u64,
 }
 
+struct FlateStreamDecoder {
+    inner: flate2::Decompress,
+    finished: bool,
+}
+
+impl FlateStreamDecoder {
+    fn new(zlib_header: bool) -> Self {
+        Self {
+            inner: flate2::Decompress::new(zlib_header),
+            finished: false,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], end: bool) -> std::io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut scratch = [0u8; 4096];
+        let mut pos = 0;
+
+        while pos < bytes.len() && !self.finished {
+            let before_in = self.inner.total_in();
+            let before_out = self.inner.total_out();
+            let status = self
+                .inner
+                .decompress(&bytes[pos..], &mut scratch, flate2::FlushDecompress::Sync)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            let consumed = (self.inner.total_in() - before_in) as usize;
+            let produced = (self.inner.total_out() - before_out) as usize;
+            pos += consumed;
+            out.extend_from_slice(&scratch[..produced]);
+            if status == flate2::Status::StreamEnd {
+                self.finished = true;
+                break;
+            }
+            if consumed == 0 && produced == 0 {
+                break;
+            }
+        }
+
+        if end && !self.finished {
+            loop {
+                let before_out = self.inner.total_out();
+                let status = self
+                    .inner
+                    .decompress(&[], &mut scratch, flate2::FlushDecompress::Finish)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+                let produced = (self.inner.total_out() - before_out) as usize;
+                out.extend_from_slice(&scratch[..produced]);
+                if status == flate2::Status::StreamEnd {
+                    self.finished = true;
+                    break;
+                }
+                if produced == 0 {
+                    break;
+                }
+            }
+            if !self.finished {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated deflate stream",
+                ));
+            }
+        }
+
+        Ok(out)
+    }
+}
+
 enum StreamDecoder {
     Gzip(flate2::write::GzDecoder<Vec<u8>>),
     /// Waiting for at least two bytes of a `deflate` stream so a split
     /// 2-byte zlib header (e.g. `0x78` alone in the first chunk) is not
     /// misclassified as raw deflate.
     PendingDeflate(Vec<u8>),
-    Zlib(flate2::write::ZlibDecoder<Vec<u8>>),
-    Deflate(flate2::write::DeflateDecoder<Vec<u8>>),
-    Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
-    Zstd(zstd::stream::write::Decoder<'static, Vec<u8>>),
+    Flate(FlateStreamDecoder),
+    Brotli(Option<Box<brotli::DecompressorWriter<Vec<u8>>>>),
+    Zstd(zstd::stream::zio::Writer<Vec<u8>, zstd::stream::raw::Decoder<'static>>),
 }
 
 impl StreamDecoder {
@@ -90,10 +156,14 @@ impl StreamDecoder {
         Some(match encoding {
             "gzip" | "x-gzip" => Self::Gzip(flate2::write::GzDecoder::new(Vec::new())),
             "deflate" => Self::PendingDeflate(Vec::with_capacity(2)),
-            "br" | "brotli" => {
-                Self::Brotli(Box::new(brotli::DecompressorWriter::new(Vec::new(), 4096)))
-            }
-            "zstd" | "zstandard" => Self::Zstd(zstd::stream::write::Decoder::new(Vec::new()).ok()?),
+            "br" | "brotli" => Self::Brotli(Some(Box::new(brotli::DecompressorWriter::new(
+                Vec::new(),
+                4096,
+            )))),
+            "zstd" | "zstandard" => Self::Zstd(zstd::stream::zio::Writer::new(
+                Vec::new(),
+                zstd::stream::raw::Decoder::new().ok()?,
+            )),
             _ => return None,
         })
     }
@@ -105,16 +175,24 @@ impl StreamDecoder {
             writer.flush()
         }
         if let Self::PendingDeflate(prefix) = self {
+            if prefix.is_empty() && bytes.len() >= 2 {
+                let zlib_header = is_zlib_header(bytes);
+                *self = Self::Flate(FlateStreamDecoder::new(zlib_header));
+                return self.feed(bytes, end);
+            }
             prefix.extend_from_slice(bytes);
-            if prefix.len() < 2 && !end {
-                return Ok(Vec::new());
+            if prefix.len() < 2 {
+                if !end || prefix.is_empty() {
+                    return Ok(Vec::new());
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated deflate stream",
+                ));
             }
             let combined = std::mem::take(prefix);
-            *self = if is_zlib_header(&combined) {
-                Self::Zlib(flate2::write::ZlibDecoder::new(Vec::new()))
-            } else {
-                Self::Deflate(flate2::write::DeflateDecoder::new(Vec::new()))
-            };
+            let zlib_header = is_zlib_header(&combined);
+            *self = Self::Flate(FlateStreamDecoder::new(zlib_header));
             return self.feed(&combined, end);
         }
         match self {
@@ -125,27 +203,30 @@ impl StreamDecoder {
                 }
                 Ok(std::mem::take(decoder.get_mut()))
             }
-            Self::Zlib(decoder) => {
-                run(decoder, bytes)?;
-                if end {
-                    decoder.try_finish()?;
-                }
-                Ok(std::mem::take(decoder.get_mut()))
-            }
-            Self::Deflate(decoder) => {
-                run(decoder, bytes)?;
-                if end {
-                    decoder.try_finish()?;
-                }
-                Ok(std::mem::take(decoder.get_mut()))
-            }
-            Self::Brotli(decoder) => {
+            Self::Flate(decoder) => decoder.feed(bytes, end),
+            Self::Brotli(slot) => {
+                let Some(decoder) = slot.as_mut() else {
+                    return Err(std::io::Error::other("brotli decoder closed"));
+                };
                 run(decoder.as_mut(), bytes)?;
-                Ok(std::mem::take(decoder.get_mut()))
+                if end {
+                    let decoder = slot.take().expect("checked above");
+                    decoder.into_inner().map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "truncated brotli stream",
+                        )
+                    })
+                } else {
+                    Ok(std::mem::take(decoder.get_mut()))
+                }
             }
             Self::Zstd(decoder) => {
                 run(decoder, bytes)?;
-                Ok(std::mem::take(decoder.get_mut()))
+                if end {
+                    decoder.finish()?;
+                }
+                Ok(std::mem::take(decoder.writer_mut()))
             }
             Self::PendingDeflate(_) => unreachable!("resolved above"),
         }
@@ -649,5 +730,90 @@ mod tests {
             .filter_map(|e| e.data["body"].as_str())
             .collect();
         assert_eq!(combined.as_bytes(), sse);
+    }
+
+    #[tokio::test]
+    async fn truncated_compressed_sse_streams_flag_decompression_error_across_encodings() {
+        let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"hello world streaming sse payload\"}}]}\n\n";
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(sse).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(sse).unwrap();
+        let zlib_bytes = zlib.finish().unwrap();
+
+        let mut raw_def = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        raw_def.write_all(sse).unwrap();
+        let raw_def_bytes = raw_def.finish().unwrap();
+
+        let mut br_bytes = Vec::new();
+        {
+            let mut br = brotli::CompressorWriter::new(&mut br_bytes, 4096, 4, 20);
+            br.write_all(sse).unwrap();
+            br.flush().unwrap();
+        }
+        let zstd_bytes = zstd::stream::encode_all(Cursor::new(sse), 1).unwrap();
+
+        let make_chunk = |id: &str, enc: &str, ts: u64, bytes: &[u8], end: bool| {
+            Event::new_with_timestamp(
+                ts,
+                "http_parser".to_string(),
+                100,
+                "agent".to_string(),
+                json!({
+                    "message_type": "response_chunk",
+                    "http_exchange_id": id,
+                    "headers": {
+                        "content-type": "text/event-stream",
+                        "content-encoding": enc
+                    },
+                    "body": String::from_utf8_lossy(bytes),
+                    "body_hex": hex::encode(bytes),
+                    "end_stream": end,
+                }),
+            )
+        };
+
+        // Complete brotli and zstd streamed SSE still succeed cleanly.
+        for (enc, full) in [("br", &br_bytes), ("zstd", &zstd_bytes)] {
+            let mid = full.len() / 2;
+            let mut decompressor = HTTPDecompressor::new();
+            let stream: EventStream = Box::pin(futures::stream::iter(vec![
+                make_chunk("ok", enc, 1, &full[..mid], false),
+                make_chunk("ok", enc, 2, &full[mid..], true),
+            ]));
+            let out: Vec<Event> = decompressor.process(stream).await.unwrap().collect().await;
+            assert!(out.iter().all(|e| e.data.get("decompression_error").is_none()), "enc={enc}");
+            let combined: String = out.iter().filter_map(|e| e.data["body"].as_str()).collect();
+            assert_eq!(combined.as_bytes(), sse, "enc={enc}");
+        }
+
+        // Truncated streams (including 1-byte pending deflate) must set decompression_error.
+        let truncated_cases: Vec<(&str, &[u8])> = vec![
+            ("deflate", &zlib_bytes[..1]),
+            ("deflate", &zlib_bytes[..zlib_bytes.len() - 4]),
+            ("deflate", &raw_def_bytes[..raw_def_bytes.len() - 4]),
+            ("gzip", &gz_bytes[..gz_bytes.len() - 4]),
+            ("br", &br_bytes[..br_bytes.len() - 2]),
+            ("zstd", &zstd_bytes[..zstd_bytes.len() - 4]),
+        ];
+        for (idx, (enc, cut)) in truncated_cases.into_iter().enumerate() {
+            let mut decompressor = HTTPDecompressor::new();
+            let stream: EventStream = Box::pin(futures::stream::iter(vec![make_chunk(
+                &format!("trunc-{idx}"),
+                enc,
+                1,
+                cut,
+                true,
+            )]));
+            let out: Vec<Event> = decompressor.process(stream).await.unwrap().collect().await;
+            assert_eq!(
+                out[0].data["decompression_error"],
+                json!(true),
+                "expected decompression_error for case {idx} ({enc})"
+            );
+        }
     }
 }

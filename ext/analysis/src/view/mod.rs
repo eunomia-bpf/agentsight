@@ -76,7 +76,25 @@ struct ViewCounts {
 enum StdioRpcId {
     Number(String),
     String(String),
+    /// Legacy fallback when `payload.id` is absent and only stringified `rpc_id` exists.
+    Untyped(String),
     Other(String),
+}
+
+impl StdioRpcId {
+    fn raw_str(&self) -> &str {
+        match self {
+            Self::Number(s) | Self::String(s) | Self::Untyped(s) | Self::Other(s) => s,
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Untyped(a), b) => a == b.raw_str(),
+            (a, Self::Untyped(b)) => a.raw_str() == b,
+            _ => self == other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -390,6 +408,8 @@ impl MaterializedView {
         }
         if row.exit_code.is_some() {
             existing.exit_code = row.exit_code;
+        }
+        if row.exit_signal.is_some() {
             existing.exit_signal = row.exit_signal;
         }
         if row.status.is_some() {
@@ -1125,5 +1145,14 @@ mod tests {
         assert_eq!(row.argv, first.argv);
         assert_eq!(row.end_timestamp_ms, Some(200));
         assert_eq!(row.exit_code, Some(0));
+
+        let mut signal_only = first.clone();
+        signal_only.exit_code = None;
+        signal_only.exit_signal = Some(9);
+        view.upsert_process_node(&signal_only);
+        let snapshot = view.export_snapshot(SnapshotOptions { audit_limit: 0 });
+        let row = snapshot.process_nodes.first().expect("process node");
+        assert_eq!(row.exit_code, Some(0));
+        assert_eq!(row.exit_signal, Some(9));
     }
 }

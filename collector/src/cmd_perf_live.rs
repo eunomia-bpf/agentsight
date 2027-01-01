@@ -568,6 +568,13 @@ fn record_live_capture_event(state: &Arc<Mutex<LiveCaptureState>>, event: &Event
     }
 
     state.etw_losses.observe(&event.data);
+    if let Some(error) = crate::runners::common::runner_error_from_event(event) {
+        state.diagnostic_count += 1;
+        state.consumer_stopped = true;
+        state.consumer_stop_count += 1;
+        state.consumer_status = Some(error.to_string());
+        return;
+    }
     if event.source != "diagnostic" {
         update_root_evidence(&mut state, event);
         return;
@@ -581,12 +588,6 @@ fn record_live_capture_event(state: &Arc<Mutex<LiveCaptureState>>, event: &Event
         if diagnostic_event == Some("ETW_DECODE_ERROR") {
             state.etw_decode_errors += 1;
         }
-    }
-    if let Some(error) = crate::runners::common::runner_error_from_event(event) {
-        state.consumer_stopped = true;
-        state.consumer_stop_count += 1;
-        state.consumer_status = Some(error.to_string());
-        return;
     }
     if diagnostic_type == Some("runner_consumer_stopped")
         || diagnostic_event == Some("ETW_CONSUMER_STOPPED")
@@ -1103,7 +1104,7 @@ mod tests {
         }));
         let err_event = Event::new_with_timestamp(
             100,
-            "diagnostic".to_string(),
+            "process".to_string(),
             0,
             "lima".to_string(),
             serde_json::json!({

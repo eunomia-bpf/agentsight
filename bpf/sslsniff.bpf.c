@@ -47,10 +47,13 @@ struct {
  * chunk size, so the subsequent clamp is preserved. */
 static __always_inline u32 clamp_probe_size(size_t len, u32 max_n)
 {
-    /* Clamp before masking so lengths >= 512 KiB saturate at max_n instead of
-     * wrapping modulo 0x7ffff (all callers pass max_n <= MAX_BUF_SIZE <= 0x7ffff). */
+    /* Saturate before masking so lengths >= 512 KiB stay clamped to max_n
+     * instead of wrapping modulo 0x7ffff. Place barrier_var(n) before the
+     * mask so clang -O2 cannot fold away `n &= 0x7ffff`, which 6.6 verifiers
+     * (e.g. TencentOS 4) rely on to prove R2 is non-negative. */
     u32 n = len > (size_t)max_n ? max_n : (u32)len;
 
+    barrier_var(n);
     n &= 0x7ffff;
     if (n > max_n)
         n = max_n;
@@ -440,8 +443,10 @@ static __always_inline int emit_ssl_exit(int rw, size_t len) {
         return 0;
 
     u64 *tsp = bpf_map_lookup_elem(&start_ns, &tid);
-    if (!tsp)
+    if (!tsp) {
+        clear_ssl_call_maps(&tid);
         return 0;
+    }
     u64 delta_ns = ts - *tsp;
 
     u64 *handlep = bpf_map_lookup_elem(&transport_handles, &tid);

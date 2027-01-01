@@ -1,4 +1,3 @@
-use super::StdioRpcId;
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 eunomia-bpf org.
 
@@ -14,7 +13,8 @@ use crate::view::{
     CanonicalEvent, EventKind, body_json, extract_model, extract_token_usage,
     extract_token_usage_from_sse, normalize_event, provider_from_host,
 };
-use crate::view::{MaterializedView, PendingRequest, StdioRequestKey};
+use crate::view::{MaterializedView, PendingRequest, StdioRequestKey, StdioRpcId};
+use std::collections::HashSet;
 use serde_json::Value;
 
 const PENDING_REQUEST_TTL_MS: u64 = 5 * 60 * 1_000;
@@ -538,7 +538,11 @@ impl MaterializedView {
             Some(&model),
             "response",
             resp.host.as_deref(),
-            "orphan_response",
+            match call_row.status.as_str() {
+                "error" => "failure",
+                "partial" => "partial",
+                _ => "orphan_response",
+            },
             "LLM response",
             response_body.as_ref(),
             0.35,
@@ -723,7 +727,7 @@ impl MaterializedView {
         // answers a request that travelled the other way (a server READs the
         // request and WRITEs the response).
         match find_unique(self.pending_stdio_tools.keys(), |key| {
-            key.pid == pid && &key.rpc_id == rpc_id && key.direction != direction
+            key.pid == pid && key.rpc_id.matches(rpc_id) && key.direction != direction
         }) {
             Match::One(key) => {
                 let key = key.clone();
@@ -735,7 +739,7 @@ impl MaterializedView {
         // Session-level stdio capture fallback: request in client, response in
         // server (different PIDs, same direction).
         match find_unique(self.pending_stdio_tools.keys(), |key| {
-            key.pid != pid && &key.rpc_id == rpc_id && key.direction == direction
+            key.pid != pid && key.rpc_id.matches(rpc_id) && key.direction == direction
         }) {
             Match::One(key) => {
                 let key = key.clone();
@@ -937,9 +941,10 @@ impl MaterializedView {
         }
 
         // Prefer reconstructed Anthropic content_blocks from SSEProcessor, which
-        // carry arguments streamed across `input_json_delta` frames. Fall back to
-        // raw `sse_events` content_block_start entries for legacy events.
-        let mut emitted_anthropic_from_blocks = false;
+        // carry arguments streamed across `input_json_delta` frames, and merge any
+        // additional tool_use entries that only appear in legacy `sse_events`.
+        let mut emitted_tool_ids: HashSet<String> = HashSet::new();
+        let mut emitted_block_indices: HashSet<u64> = HashSet::new();
         if let Some(blocks) = parsed_json
             .as_ref()
             .and_then(|json| json.get("content_blocks"))
@@ -949,12 +954,21 @@ impl MaterializedView {
                 if block.get("type").and_then(Value::as_str) != Some("tool_use") {
                     continue;
                 }
-                emitted_anthropic_from_blocks = true;
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
                 let tool_call_id = block.get("id").and_then(Value::as_str);
+                if let Some(id) = tool_call_id {
+                    emitted_tool_ids.insert(id.to_string());
+                }
+                if let Some(block_idx) = block.get("index").and_then(Value::as_u64) {
+                    emitted_block_indices.insert(block_idx);
+                }
+                let is_complete = block
+                    .get("complete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let input = match block.get("input") {
                     Some(v) if !v.is_null() => v.clone(),
-                    _ => {
+                    _ if is_complete => {
                         let partial = block.get("partial_json").and_then(Value::as_str);
                         if partial.is_none_or(|s| s.trim().is_empty()) {
                             Value::Object(serde_json::Map::new())
@@ -962,6 +976,7 @@ impl MaterializedView {
                             parse_optional_json(partial)
                         }
                     }
+                    _ => Value::Null,
                 };
                 self.emit_observed_sse_tool(
                     event,
@@ -974,9 +989,6 @@ impl MaterializedView {
                     input,
                 )?;
             }
-        }
-        if emitted_anthropic_from_blocks {
-            return Ok(());
         }
 
         let Some(events) = event.attributes.get("sse_events").and_then(Value::as_array) else {
@@ -991,6 +1003,17 @@ impl MaterializedView {
             }
             let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
             let tool_call_id = block.get("id").and_then(Value::as_str);
+            if tool_call_id.is_some_and(|id| emitted_tool_ids.contains(id)) {
+                continue;
+            }
+            if tool_call_id.is_none()
+                && sse
+                    .pointer("/parsed_data/index")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|block_idx| emitted_block_indices.contains(&block_idx))
+            {
+                continue;
+            }
             let input_json = block.get("input").map(Value::to_string);
             self.emit_observed_sse_tool(
                 event,
@@ -1509,15 +1532,32 @@ fn stdio_rpc_id_key(payload_id: Option<&Value>, fallback_id: Option<&str>) -> Op
     match payload_id {
         Some(Value::Number(n)) => Some(StdioRpcId::Number(n.to_string())),
         Some(Value::String(s)) => Some(StdioRpcId::String(s.clone())),
-        Some(Value::Null) | None => fallback_id.map(|id| StdioRpcId::String(id.to_string())),
+        Some(Value::Null) => None,
         Some(other) => Some(StdioRpcId::Other(other.to_string())),
+        None => fallback_id.map(|id| StdioRpcId::Untyped(id.to_string())),
     }
+}
+
+fn is_incomplete_completion_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(
+            "truncated"
+                | "capture_end"
+                | "capture_loss"
+                | "decompression_error"
+                | "evicted"
+                | "timeout"
+                | "protocol_error"
+        )
+    )
 }
 
 fn apply_response_outcome(call_row: &mut LlmCallRow, resp: &CanonicalEvent) {
     call_row.completion_reason = resp.completion_reason.clone();
     let incomplete = resp.attributes.get("incomplete").and_then(Value::as_bool) == Some(true)
-        || resp.attributes.get("body_truncated").and_then(Value::as_bool) == Some(true);
+        || resp.attributes.get("body_truncated").and_then(Value::as_bool) == Some(true)
+        || is_incomplete_completion_reason(resp.completion_reason.as_deref());
     if resp.completion_reason.as_deref() == Some("error")
         || call_row.status_code.is_some_and(|code| code >= 400)
     {
@@ -2672,5 +2712,119 @@ mod tests {
         assert_eq!(str_row.output["content"], "str-reply");
         assert_eq!(num_row.tool_call_id.as_deref(), Some("1"));
         assert_eq!(str_row.tool_call_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn stdio_mcp_correlates_mixed_typed_and_untyped_ids_and_ignores_null_id() {
+        let mut view = MaterializedView::new();
+        // Typed numeric request id = 7
+        view.ingest_event(&Event::new_with_timestamp(
+            1_000,
+            "stdio".to_string(),
+            500,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "READ",
+                "fd": 0,
+                "rpc_kind": "request",
+                "rpc_id": "7",
+                "rpc_method": "tools/call",
+                "rpc_payload": {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "legacy_match", "arguments": {}}}
+            }),
+        ))
+        .unwrap();
+        // Legacy response without payload.id, only stringified rpc_id = "7"
+        view.ingest_event(&Event::new_with_timestamp(
+            1_010,
+            "stdio".to_string(),
+            500,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "WRITE",
+                "fd": 1,
+                "rpc_kind": "response",
+                "rpc_id": "7",
+                "rpc_payload": {"jsonrpc": "2.0", "result": {"ok": true}}
+            }),
+        ))
+        .unwrap();
+        // Explicit JSON id: null must NOT correlate even if rpc_id fallback is populated.
+        view.ingest_event(&Event::new_with_timestamp(
+            1_020,
+            "stdio".to_string(),
+            500,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "READ",
+                "fd": 0,
+                "rpc_kind": "request",
+                "rpc_id": "null",
+                "rpc_method": "tools/call",
+                "rpc_payload": {"jsonrpc": "2.0", "id": null, "method": "tools/call", "params": {"name": "null_id_tool", "arguments": {}}}
+            }),
+        ))
+        .unwrap();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_030,
+            "stdio".to_string(),
+            500,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "WRITE",
+                "fd": 1,
+                "rpc_kind": "response",
+                "rpc_id": "null",
+                "rpc_payload": {"jsonrpc": "2.0", "id": null, "result": {"ok": true}}
+            }),
+        ))
+        .unwrap();
+
+        let rows = tool_rows(&view);
+        let matched = rows.iter().find(|r| r.tool_name.as_deref() == Some("legacy_match")).unwrap();
+        assert_eq!(matched.status.as_deref(), Some("success"));
+        assert_eq!(matched.output["ok"], true);
+        let null_row = rows.iter().find(|r| r.tool_name.as_deref() == Some("null_id_tool")).unwrap();
+        assert_eq!(null_row.status.as_deref(), Some("observed"));
+        assert!(null_row.output.is_null());
+    }
+
+    #[test]
+    fn incomplete_completion_reason_marks_partial_and_incomplete_anthropic_tool_input_stays_null() {
+        let mut view = MaterializedView::new();
+        let json_content = json!({
+            "model": "claude-test",
+            "content_blocks": [{
+                "index": 0,
+                "type": "tool_use",
+                "id": "toolu_partial",
+                "name": "TodoWrite",
+                "partial_json": "{\"todos\":[{\"content\":\"half\"}]}",
+                "input": null,
+                "complete": false
+            }]
+        })
+        .to_string();
+        let sse = Event::new_with_timestamp(
+            2_000,
+            "sse_processor".to_string(),
+            600,
+            "claude".to_string(),
+            json!({
+                "message_type": "response",
+                "host": "api.anthropic.com",
+                "status_code": 200,
+                "completion_reason": "decompression_error",
+                "json_content": json_content
+            }),
+        );
+        view.ingest_event(&sse).unwrap();
+
+        let snap = view.export_snapshot(crate::view::SnapshotOptions { audit_limit: 10 });
+        let call = view.llm_call_rows(10).into_iter().next().unwrap();
+        assert_eq!(call.status, "partial");
+        assert_eq!(snap.audit_events[0].status.as_deref(), Some("partial"));
+        let tool = tool_rows(&view).into_iter().next().unwrap();
+        assert_eq!(tool.tool_name.as_deref(), Some("TodoWrite"));
+        assert!(tool.input.is_null(), "incomplete partial_json must not be parsed as authoritative input: {:?}", tool.input);
     }
 }

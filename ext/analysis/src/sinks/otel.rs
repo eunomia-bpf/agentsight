@@ -990,10 +990,10 @@ fn build_otlp_payload(
                 span_status = json!({ "code": 2, "message": message });
             }
             Some("partial") => {
-                let message = req
-                    .completion_reason
-                    .as_deref()
-                    .unwrap_or("incomplete response");
+                let message = match req.completion_reason.as_deref() {
+                    Some("done") | None => "incomplete response",
+                    Some(reason) => reason,
+                };
                 span_status = json!({ "code": 2, "message": message });
             }
             _ => {}
@@ -2283,8 +2283,12 @@ mod tests {
 
     #[test]
     fn otel_chat_span_marks_http_200_provider_error_and_partial_as_error() {
-        for (status, reason) in [("error", "error"), ("partial", "truncated")] {
-            let mut call = agent_call(&format!("llm-{status}"), None, 42, "claude", 1000);
+        for (status, reason, expected) in [
+            ("error", "error", "error"),
+            ("partial", "truncated", "truncated"),
+            ("partial", "done", "incomplete response"),
+        ] {
+            let mut call = agent_call(&format!("llm-{status}-{reason}"), None, 42, "claude", 1000);
             call.status = status.to_string();
             call.status_code = Some(200);
             call.completion_reason = Some(reason.to_string());
@@ -2301,8 +2305,8 @@ mod tests {
                 RedactionMode::Preview,
             );
             let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
-            assert_eq!(span["status"]["code"], 2, "status={status}");
-            assert_eq!(span["status"]["message"], reason);
+            assert_eq!(span["status"]["code"], 2, "status={status} reason={reason}");
+            assert_eq!(span["status"]["message"], expected);
         }
     }
 }

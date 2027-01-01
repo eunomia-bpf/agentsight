@@ -960,7 +960,7 @@ impl FileIoCorrelator {
         mapper: NtDevicePathMapper,
         path_capacity: usize,
         irp_capacity: usize,
-        _op_end_capacity: usize,
+        op_end_capacity: usize,
         write_window_ms: u64,
         write_key_capacity: usize,
     ) -> Self {
@@ -968,7 +968,7 @@ impl FileIoCorrelator {
             mapper,
             path_table: FilePathTable::new(path_capacity),
             pending_irps: PendingIrpTable::new(irp_capacity),
-            pending_op_ends: BoundedOrderMap::new(MAX_PENDING_OP_ENDS),
+            pending_op_ends: BoundedOrderMap::new(op_end_capacity),
             write_throttle: FileWriteThrottle::new(write_window_ms, write_key_capacity),
             filtered_probe_misses: 0,
         }

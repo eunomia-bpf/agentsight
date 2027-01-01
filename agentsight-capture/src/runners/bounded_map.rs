@@ -53,10 +53,7 @@ impl<K: Eq + Hash + Clone, V> BoundedOrderMap<K, V> {
             return None;
         }
         let evicted = self.evict_if_full();
-        let epoch = self.alloc_gen();
-        self.entries.insert(key.clone(), (epoch, value));
-        self.order.push_back((key, epoch));
-        self.compact_if_needed();
+        self.insert_fresh(key, value);
         evicted
     }
 
@@ -64,18 +61,19 @@ impl<K: Eq + Hash + Clone, V> BoundedOrderMap<K, V> {
     /// insertion order), or insert and evict the oldest live entry if at capacity.
     pub(crate) fn insert_replacing(&mut self, key: K, value: V) -> Option<V> {
         if self.entries.contains_key(&key) {
-            let epoch = self.alloc_gen();
-            let prev = self.entries.insert(key.clone(), (epoch, value)).map(|(_, v)| v);
-            self.order.push_back((key, epoch));
-            self.compact_if_needed();
-            return prev;
+            return self.insert_fresh(key, value);
         }
         let evicted = self.evict_if_full();
+        self.insert_fresh(key, value);
+        evicted
+    }
+
+    fn insert_fresh(&mut self, key: K, value: V) -> Option<V> {
         let epoch = self.alloc_gen();
-        self.entries.insert(key.clone(), (epoch, value));
+        let prev = self.entries.insert(key.clone(), (epoch, value)).map(|(_, v)| v);
         self.order.push_back((key, epoch));
         self.compact_if_needed();
-        evicted
+        prev
     }
 
     pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
@@ -100,8 +98,27 @@ impl<K: Eq + Hash + Clone, V> BoundedOrderMap<K, V> {
     }
 
     fn alloc_gen(&mut self) -> u64 {
-        self.next_gen = self.next_gen.wrapping_add(1);
+        if self.next_gen == u64::MAX {
+            self.renumber_generations();
+        }
+        self.next_gen += 1;
         self.next_gen
+    }
+
+    fn renumber_generations(&mut self) {
+        let mut live_order = VecDeque::with_capacity(self.entries.len());
+        let mut next = 0_u64;
+        for (key, gen_id) in std::mem::take(&mut self.order) {
+            if let Some((cur_gen, _)) = self.entries.get_mut(&key)
+                && *cur_gen == gen_id
+            {
+                next += 1;
+                *cur_gen = next;
+                live_order.push_back((key, next));
+            }
+        }
+        self.order = live_order;
+        self.next_gen = next;
     }
 
     fn prune_stale_head(&mut self) {
@@ -191,5 +208,16 @@ mod tests {
         assert_eq!(map2.drain_values().len(), 3);
         map2.clear();
         assert_eq!(map2.len(), 0);
+    }
+
+    #[test]
+    fn generation_wraparound_renumbers_live_entries_without_collision() {
+        let mut map = BoundedOrderMap::new(2);
+        map.next_gen = u64::MAX - 1;
+        assert_eq!(map.insert_or_update(1_u64, "first"), None);
+        assert_eq!(map.insert_or_update(2_u64, "second"), None);
+        assert_eq!(map.insert_or_update(3_u64, "third"), Some("first"));
+        assert_eq!(map.get(&2), Some(&"second"));
+        assert_eq!(map.get(&3), Some(&"third"));
     }
 }
