@@ -88,8 +88,11 @@ The process probe's `FILE_OPEN` JSON records include `read`, `write`, `exec`,
 `layer`, `dev`, and `ino` on kernels that support resolved file-open tracing.
 They cover successful regular-file opens from `open`, `openat2`, io_uring, and
 exec, including the ELF interpreter. They are emitted once per process, file,
-access, and overlay layer until an LRU entry is evicted. `FILE_OPEN_LOST` counts
-ring-buffer drops and BPF recursion misses. On older kernels, the probe
+access, and overlay layer until an LRU entry is evicted. `FILE_OPEN_LOST`
+reports the new `count` of ring-buffer drops, which cover in-scope opens, and
+the new `recursion_misses`, which the kernel counts for the whole program
+(including opens outside the scope) whenever it skips it because it is already
+running on that CPU. On older kernels, the probe
 announces its syscall fallback on stderr and retains the original `FILE_OPEN`
 fields and aggregation behavior.
 

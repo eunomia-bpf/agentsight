@@ -94,9 +94,10 @@ the HTTP exchange, not from matching provider IDs.
   another input event arrives. It is not a wall-clock background timer.
   A bounded, timeout-limited retired-ID cache suppresses late chunks; it is not
   an unlimited deduplication history.
-- HTTP/1 transfer chunks still need valid complete framing within the existing
-  1 MiB per-direction buffer. The total SSE body can exceed that HTTP buffer
-  as completed transfer chunks are drained. HTTP/2 DATA is drained per frame.
+- HTTP/1 transfer chunk data is drained as it arrives, so neither one transfer
+  chunk nor the total SSE body is bounded by the 1 MiB per-direction HTTP
+  buffer; the chunk's closing CRLF is still checked. HTTP/2 DATA is drained
+  per frame.
 - Compressed SSE keeps the existing bounded whole-HTTP-body/decompression path;
   incremental gzip/brotli/zstd decompression is not introduced here.
 - Events without complete transport identity keep the existing raw/legacy SSE

@@ -48,6 +48,8 @@ pub struct MaterializedView {
     pending: HashMap<(u32, u64), VecDeque<PendingRequest>>,
     pending_by_exchange: HashMap<String, PendingRequest>,
     active_processes: HashMap<(u32, Option<u64>), String>,
+    /// Open stdio `tools/call` requests.
+    pending_stdio_tools: HashMap<StdioRequestKey, ToolCallRow>,
     counts: ViewCounts,
     start_timestamp_ms: Option<u64>,
     end_timestamp_ms: Option<u64>,
@@ -66,6 +68,16 @@ struct ViewCounts {
     sessions: i64,
     network_targets: i64,
     resource_samples: i64,
+}
+
+/// Identity of an open stdio request. A JSON-RPC id is only unique per sender
+/// and connection, so the id alone, or with the PID, can name several requests.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StdioRequestKey {
+    pid: u32,
+    fd: Option<i64>,
+    direction: String,
+    rpc_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +126,7 @@ impl MaterializedView {
             sinks: Vec::new(),
             pending: self.pending.clone(),
             pending_by_exchange: self.pending_by_exchange.clone(),
+            pending_stdio_tools: self.pending_stdio_tools.clone(),
             active_processes: self.active_processes.clone(),
             counts: self.counts.clone(),
             start_timestamp_ms: self.start_timestamp_ms,
@@ -370,6 +383,7 @@ impl MaterializedView {
         }
         if row.exit_code.is_some() {
             existing.exit_code = row.exit_code;
+            existing.exit_signal = row.exit_signal;
         }
         if row.status.is_some() {
             existing.status = row.status.clone();
@@ -865,6 +879,7 @@ mod tests {
             argv: Vec::new(),
             cwd: Some(cwd.to_string()),
             exit_code: None,
+            exit_signal: None,
             status: Some("observed".to_string()),
             view_source: "process".to_string(),
             confidence: Some(0.8),
@@ -1083,6 +1098,7 @@ mod tests {
             ],
             cwd: Some("/tmp".to_string()),
             exit_code: None,
+            exit_signal: None,
             status: Some("running".to_string()),
             view_source: "process".to_string(),
             confidence: Some(1.0),

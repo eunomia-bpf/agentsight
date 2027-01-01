@@ -628,7 +628,7 @@ pub(crate) fn run_live_top_query(
         io::stdout().flush()?;
 
         iterations += 1;
-        if count.is_some_and(|max| iterations >= max) || crate::shutdown_requested() {
+        if count.is_some_and(|max| iterations >= max) || crate::shutdown::requested() {
             break;
         }
         std::thread::sleep(interval);

@@ -1663,6 +1663,7 @@ mod tests {
         let snapshot = Snapshot {
             audit_events: vec![
                 crate::model::AuditEventRow {
+                    sandbox_id: None,
                     id: "net-connect".to_string(),
                     timestamp_ms: 2,
                     audit_type: "network".to_string(),
@@ -1681,6 +1682,7 @@ mod tests {
                     confidence: Some(0.75),
                 },
                 crate::model::AuditEventRow {
+                    sandbox_id: None,
                     id: "net-udp".to_string(),
                     timestamp_ms: 3,
                     audit_type: "network".to_string(),
