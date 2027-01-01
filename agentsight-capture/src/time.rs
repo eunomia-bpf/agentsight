@@ -42,6 +42,16 @@ fn sample_monotonic_epoch_offset_ns() -> Option<i128> {
     Some(realtime - (before + (after - before) / 2))
 }
 
+/// Current offset from this host's `CLOCK_MONOTONIC` to UNIX epoch time, in
+/// nanoseconds (`epoch_ns = monotonic_ns + offset`).
+pub fn monotonic_epoch_offset_ns() -> i128 {
+    #[cfg(unix)]
+    if let Some(offset) = sample_monotonic_epoch_offset_ns() {
+        return offset;
+    }
+    i128::from(get_boot_time_secs()) * 1_000_000_000
+}
+
 fn epoch_ms_with_offset(ns_since_boot: u64, offset_ns: i128) -> u64 {
     (i128::from(ns_since_boot) + offset_ns)
         .div_euclid(1_000_000)

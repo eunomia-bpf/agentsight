@@ -13,7 +13,9 @@ background processes running after restart.
 
 The portable commands use native Claude, Codex, Gemini, OpenCode, and OpenClaw
 session files on Windows, macOS, and Linux. The eBPF-backed `record` and debug
-commands remain Linux-only and have additional privilege requirements.
+commands remain Linux-only and have additional privilege requirements. On
+macOS, `top` can run the Linux process probe inside a Lima VM; see
+[docs/lima.md](lima.md).
 
 ## Linux
 
