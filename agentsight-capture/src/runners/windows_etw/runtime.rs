@@ -2,12 +2,18 @@
 // Copyright (c) 2026 eunomia-bpf org.
 
 use super::RunnerError;
+use super::file_io::{
+    FILEIO_PROVIDER_GUID, fileio_opcode, peek_file_irp_ptr,
+    should_capture_payload_in_callback as should_capture_file_io_payload_in_callback,
+};
 use super::network::{
     EtwNetworkProvider, TCPIP_PROVIDER_GUID, UDPIP_PROVIDER_GUID, should_capture_in_callback,
 };
+use super::payload::event_pointer_size;
+use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -18,12 +24,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_PROCESS,
-    EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_FILE_IO, EVENT_TRACE_FLAG_FILE_IO_INIT,
+    EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_FLAG_PROCESS, EVENT_TRACE_LOGFILEW,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, OpenTraceW,
     PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE,
     ProcessTrace, StartTraceW, WNODE_FLAG_TRACED_GUID,
 };
+
+const MAX_CALLBACK_FILE_IRPS: usize = 8_192;
 
 const INVALID_PROCESSTRACE_HANDLE_VALUE: u64 = u64::MAX;
 const ETW_STARTUP_PROBE: Duration = Duration::from_millis(100);
@@ -40,6 +48,7 @@ pub(super) enum EtwProviderKind {
     Process,
     TcpIp,
     UdpIp,
+    FileIo,
 }
 
 #[derive(Debug, Clone)]
@@ -57,13 +66,53 @@ pub(super) struct RawEtwEvent {
     pub(super) user_data: Vec<u8>,
 }
 
+#[derive(Debug)]
+struct CallbackFileIrpFilter {
+    capacity: usize,
+    active: HashSet<u64>,
+    order: VecDeque<u64>,
+}
+
+impl CallbackFileIrpFilter {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            active: HashSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn record_active_irp(&mut self, irp_ptr: u64) {
+        if irp_ptr == 0 || !self.active.insert(irp_ptr) {
+            return;
+        }
+        while self.active.len() > self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.active.remove(&oldest);
+        }
+        self.order.push_back(irp_ptr);
+    }
+
+    fn take_active_irp(&mut self, irp_ptr: u64) -> bool {
+        if irp_ptr == 0 {
+            return false;
+        }
+        self.active.remove(&irp_ptr)
+    }
+}
+
 struct EtwCallbackState {
     sender: mpsc::Sender<RawEtwEvent>,
     network_sender: Option<mpsc::Sender<RawEtwEvent>>,
+    file_sender: Option<mpsc::Sender<RawEtwEvent>>,
+    active_file_irps: Mutex<CallbackFileIrpFilter>,
     stopped: AtomicBool,
     sequence: AtomicU64,
     dropped_records: AtomicU64,
     network_dropped_records: AtomicU64,
+    file_dropped_records: AtomicU64,
     callback_errors: AtomicU64,
     stop_errors: AtomicU64,
 }
@@ -72,6 +121,7 @@ struct EtwCallbackState {
 pub(super) struct EtwLossSnapshot {
     pub(super) application_queue_dropped_records: u64,
     pub(super) network_queue_dropped_records: u64,
+    pub(super) file_queue_dropped_records: u64,
     pub(super) callback_errors: u64,
     pub(super) stop_errors: u64,
     pub(super) native_events_lost: u64,
@@ -84,17 +134,34 @@ impl EtwCallbackState {
     fn new(
         sender: mpsc::Sender<RawEtwEvent>,
         network_sender: Option<mpsc::Sender<RawEtwEvent>>,
+        file_sender: Option<mpsc::Sender<RawEtwEvent>>,
     ) -> Self {
         Self {
             sender,
             network_sender,
+            file_sender,
+            active_file_irps: Mutex::new(CallbackFileIrpFilter::new(MAX_CALLBACK_FILE_IRPS)),
             stopped: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
             dropped_records: AtomicU64::new(0),
             network_dropped_records: AtomicU64::new(0),
+            file_dropped_records: AtomicU64::new(0),
             callback_errors: AtomicU64::new(0),
             stop_errors: AtomicU64::new(0),
         }
+    }
+
+    fn record_active_file_irp(&self, irp_ptr: u64) {
+        if let Ok(mut guard) = self.active_file_irps.lock() {
+            guard.record_active_irp(irp_ptr);
+        }
+    }
+
+    fn take_active_file_irp(&self, irp_ptr: u64) -> bool {
+        let Ok(mut guard) = self.active_file_irps.lock() else {
+            return false;
+        };
+        guard.take_active_irp(irp_ptr)
     }
 
     fn enqueue(&self, event: RawEtwEvent) -> bool {
@@ -118,10 +185,23 @@ impl EtwCallbackState {
         }
     }
 
-    fn loss_snapshot(&self) -> (u64, u64, u64, u64) {
+    fn enqueue_file(&self, event: RawEtwEvent) -> bool {
+        let Some(file_sender) = &self.file_sender else {
+            return false;
+        };
+        if file_sender.try_send(event).is_ok() {
+            true
+        } else {
+            self.file_dropped_records.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    fn loss_snapshot(&self) -> (u64, u64, u64, u64, u64) {
         (
             self.dropped_records.load(Ordering::Relaxed),
             self.network_dropped_records.load(Ordering::Relaxed),
+            self.file_dropped_records.load(Ordering::Relaxed),
             self.callback_errors.load(Ordering::Relaxed),
             self.stop_errors.load(Ordering::Relaxed),
         )
@@ -169,9 +249,11 @@ impl EtwRuntime {
     pub(super) fn start(
         sender: mpsc::Sender<RawEtwEvent>,
         network_sender: Option<mpsc::Sender<RawEtwEvent>>,
+        file_sender: Option<mpsc::Sender<RawEtwEvent>>,
     ) -> Result<Self, RunnerError> {
         let include_network = network_sender.is_some();
-        let state = Arc::new(EtwCallbackState::new(sender, network_sender));
+        let include_file = file_sender.is_some();
+        let state = Arc::new(EtwCallbackState::new(sender, network_sender, file_sender));
         // A non-SystemTraceControlGuid with SYSTEM_LOGGER_MODE can coexist with
         // the reserved NT Kernel Logger session.
         let mut name_utf16: Vec<u16> = SESSION_NAME.encode_utf16().collect();
@@ -183,15 +265,18 @@ impl EtwRuntime {
         buffer.properties.Wnode.ClientContext = 1;
         buffer.properties.Wnode.Guid = AGENTSIGHT_ETW_CONTROL_GUID;
         buffer.properties.BufferSize = 64;
-        buffer.properties.MinimumBuffers = 16;
-        buffer.properties.MaximumBuffers = 64;
+        buffer.properties.MinimumBuffers = if include_file { 32 } else { 16 };
+        buffer.properties.MaximumBuffers = if include_file { 128 } else { 64 };
         buffer.properties.FlushTimer = 1;
         buffer.properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
-        buffer.properties.EnableFlags = if include_network {
-            EVENT_TRACE_FLAG_PROCESS | EVENT_TRACE_FLAG_NETWORK_TCPIP
-        } else {
-            EVENT_TRACE_FLAG_PROCESS
-        };
+        let mut enable_flags = EVENT_TRACE_FLAG_PROCESS;
+        if include_network {
+            enable_flags |= EVENT_TRACE_FLAG_NETWORK_TCPIP;
+        }
+        if include_file {
+            enable_flags |= EVENT_TRACE_FLAG_FILE_IO | EVENT_TRACE_FLAG_FILE_IO_INIT;
+        }
+        buffer.properties.EnableFlags = enable_flags;
         buffer.properties.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
         buffer.properties.LogFileNameOffset = 0;
         buffer.logger_name[..name_utf16.len()].copy_from_slice(&name_utf16);
@@ -459,12 +544,14 @@ impl EtwRuntime {
         let (
             application_queue_dropped_records,
             network_queue_dropped_records,
+            file_queue_dropped_records,
             callback_errors,
             stop_errors,
         ) = self.state.loss_snapshot();
         EtwLossSnapshot {
             application_queue_dropped_records,
             network_queue_dropped_records,
+            file_queue_dropped_records,
             callback_errors,
             stop_errors,
             native_events_lost: self.native_events_lost,
@@ -567,19 +654,23 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             )
         {
             EtwProviderKind::UdpIp
+        } else if state.file_sender.is_some()
+            && guids_equal(&record.EventHeader.ProviderId, &FILEIO_PROVIDER_GUID)
+        {
+            EtwProviderKind::FileIo
         } else {
             return;
         };
 
-        let user_data = if record.UserDataLength == 0 {
-            Vec::new()
+        let raw_slice = if record.UserDataLength == 0 {
+            &[][..]
         } else {
             match unsafe {
                 (record.UserData as *const u8)
                     .as_ref()
                     .map(|ptr| std::slice::from_raw_parts(ptr, record.UserDataLength as usize))
             } {
-                Some(slice) => slice.to_vec(),
+                Some(slice) => slice,
                 None => {
                     match provider {
                         EtwProviderKind::Process => {
@@ -588,12 +679,40 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
                         EtwProviderKind::TcpIp | EtwProviderKind::UdpIp => {
                             state.network_dropped_records.fetch_add(1, Ordering::Relaxed);
                         }
+                        EtwProviderKind::FileIo => {
+                            state.file_dropped_records.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     return;
                 }
             }
         };
 
+        let opcode = record.EventHeader.EventDescriptor.Opcode;
+        let version = record.EventHeader.EventDescriptor.Version;
+        let tracked_irp = if provider == EtwProviderKind::FileIo {
+            let pointer_size = event_pointer_size(record.EventHeader.Flags);
+            if !should_capture_file_io_payload_in_callback(opcode, version, pointer_size, raw_slice)
+            {
+                return;
+            }
+            if opcode == fileio_opcode::OP_END {
+                let Some(irp_ptr) = peek_file_irp_ptr(opcode, version, pointer_size, raw_slice)
+                else {
+                    return;
+                };
+                if !state.take_active_file_irp(irp_ptr) {
+                    return;
+                }
+                None
+            } else {
+                peek_file_irp_ptr(opcode, version, pointer_size, raw_slice).filter(|&ptr| ptr != 0)
+            }
+        } else {
+            None
+        };
+
+        let user_data = raw_slice.to_vec();
         let event = RawEtwEvent {
             provider,
             sequence: state.sequence.fetch_add(1, Ordering::Relaxed),
@@ -601,8 +720,8 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             process_id: record.EventHeader.ProcessId,
             thread_id: record.EventHeader.ThreadId,
             event_id: record.EventHeader.EventDescriptor.Id,
-            version: record.EventHeader.EventDescriptor.Version,
-            opcode: record.EventHeader.EventDescriptor.Opcode,
+            version,
+            opcode,
             flags: record.EventHeader.Flags,
             user_data,
         };
@@ -612,6 +731,13 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
             }
             EtwProviderKind::TcpIp | EtwProviderKind::UdpIp => {
                 state.enqueue_network(event);
+            }
+            EtwProviderKind::FileIo => {
+                if state.enqueue_file(event)
+                    && let Some(irp_ptr) = tracked_irp
+                {
+                    state.record_active_file_irp(irp_ptr);
+                }
             }
         }
     }));
@@ -633,8 +759,27 @@ fn guids_equal(left: &windows_sys::core::GUID, right: &windows_sys::core::GUID) 
 
 #[cfg(test)]
 mod tests {
+    use super::super::file_io::tests::{
+        build_info_v3_payload, build_name_payload, build_op_end_payload, build_rw_v3_payload,
+    };
     use super::*;
     use tokio::sync::mpsc;
+    use windows_sys::Win32::System::Diagnostics::Etw::EVENT_HEADER_FLAG_64_BIT_HEADER;
+
+    fn dispatch_test_file_io_record(state: &Arc<EtwCallbackState>, opcode: u8, payload: &mut [u8]) {
+        let mut record: EVENT_RECORD = unsafe { std::mem::zeroed() };
+        record.EventHeader.ProviderId = FILEIO_PROVIDER_GUID;
+        record.EventHeader.Flags = EVENT_HEADER_FLAG_64_BIT_HEADER as u16;
+        record.EventHeader.ProcessId = 200;
+        record.EventHeader.ThreadId = 1;
+        record.EventHeader.EventDescriptor.Id = u16::from(opcode);
+        record.EventHeader.EventDescriptor.Version = 3;
+        record.EventHeader.EventDescriptor.Opcode = opcode;
+        record.UserData = payload.as_mut_ptr().cast();
+        record.UserDataLength = payload.len() as u16;
+        record.UserContext = Arc::as_ptr(state).cast_mut().cast();
+        unsafe { etw_event_record_callback(&mut record) };
+    }
 
     #[test]
     fn invalid_trace_handle_matches_the_etw_sentinel() {
@@ -648,7 +793,7 @@ mod tests {
     #[tokio::test]
     async fn bounded_queue_loss_is_explicit() {
         let (sender, mut receiver) = mpsc::channel(1);
-        let state = EtwCallbackState::new(sender, None);
+        let state = EtwCallbackState::new(sender, None, None);
         let event = RawEtwEvent {
             provider: EtwProviderKind::Process,
             sequence: 0,
@@ -665,6 +810,7 @@ mod tests {
         assert!(!state.enqueue(event));
         assert_eq!(state.loss_snapshot().0, 1);
         assert_eq!(state.loss_snapshot().1, 0);
+        assert_eq!(state.loss_snapshot().2, 0);
         assert!(receiver.try_recv().is_ok());
     }
 
@@ -672,7 +818,8 @@ mod tests {
     async fn network_queue_saturation_does_not_drop_process_events() {
         let (proc_tx, mut proc_rx) = mpsc::channel(2);
         let (net_tx, mut net_rx) = mpsc::channel(1);
-        let state = EtwCallbackState::new(proc_tx, Some(net_tx));
+        let (file_tx, mut file_rx) = mpsc::channel(1);
+        let state = EtwCallbackState::new(proc_tx, Some(net_tx), Some(file_tx));
         let proc_event = RawEtwEvent {
             provider: EtwProviderKind::Process,
             sequence: 0,
@@ -697,14 +844,30 @@ mod tests {
             flags: 0,
             user_data: Vec::new(),
         };
+        let file_event = RawEtwEvent {
+            provider: EtwProviderKind::FileIo,
+            sequence: 2,
+            timestamp: 0,
+            process_id: 1,
+            thread_id: 1,
+            event_id: 68,
+            version: 3,
+            opcode: 68,
+            flags: 0,
+            user_data: Vec::new(),
+        };
         assert!(state.enqueue_network(net_event.clone()));
         assert!(!state.enqueue_network(net_event));
+        assert!(state.enqueue_file(file_event.clone()));
+        assert!(!state.enqueue_file(file_event));
         assert!(state.enqueue(proc_event));
-        let (proc_drops, net_drops, _, _) = state.loss_snapshot();
+        let (proc_drops, net_drops, file_drops, _, _) = state.loss_snapshot();
         assert_eq!(proc_drops, 0);
         assert_eq!(net_drops, 1);
+        assert_eq!(file_drops, 1);
         assert!(proc_rx.try_recv().is_ok());
         assert!(net_rx.try_recv().is_ok());
+        assert!(file_rx.try_recv().is_ok());
     }
 
     #[test]
@@ -747,5 +910,120 @@ mod tests {
         assert!(status_sender.send(ERROR_ACCESS_DENIED).is_ok());
         assert_eq!(status_receiver.try_recv(), Ok(ERROR_ACCESS_DENIED));
         assert!(record_receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn callback_file_irp_filter_matches_recorded_irps_once_and_evicts_oldest_at_capacity() {
+        let mut filter = CallbackFileIrpFilter::new(2);
+        assert!(!filter.take_active_irp(0));
+        assert!(!filter.take_active_irp(0x10));
+
+        filter.record_active_irp(0);
+        filter.record_active_irp(0x10);
+        filter.record_active_irp(0x10); // duplicate does not consume extra slot
+        filter.record_active_irp(0x20);
+        assert_eq!(filter.order.len(), 2);
+
+        // Recording 0x30 evicts the oldest active IRP (0x10).
+        filter.record_active_irp(0x30);
+        assert!(!filter.take_active_irp(0x10));
+        assert!(filter.take_active_irp(0x20));
+        assert!(!filter.take_active_irp(0x20));
+        assert!(filter.take_active_irp(0x30));
+    }
+
+    #[tokio::test]
+    async fn callback_drops_reads_before_file_queue_and_retains_exact_writes_and_op_ends() {
+        let (proc_tx, _proc_rx) = mpsc::channel(2);
+        let (file_tx, mut file_rx) = mpsc::channel(8);
+        let state = Arc::new(EtwCallbackState::new(proc_tx, None, Some(file_tx)));
+
+        let write_irps = [0xA101_u64, 0xA102, 0xA103];
+        let mut write_idx = 0usize;
+
+        for idx in 0_u64..20 {
+            let read_irp = 0x1000 + idx;
+            let mut read_payload = build_rw_v3_payload(8, 0, read_irp, 0x5000, 0, 1, 4096, 0);
+            dispatch_test_file_io_record(&state, fileio_opcode::READ, &mut read_payload);
+            let mut read_end = build_op_end_payload(8, read_irp, 4096, 0);
+            dispatch_test_file_io_record(&state, fileio_opcode::OP_END, &mut read_end);
+
+            if matches!(idx, 2 | 10 | 17) {
+                let irp_ptr = write_irps[write_idx];
+                write_idx += 1;
+                let mut write_payload = build_rw_v3_payload(8, 0, irp_ptr, 0x5100, 0, 1, 64, 0);
+                dispatch_test_file_io_record(&state, fileio_opcode::WRITE, &mut write_payload);
+                let mut write_end = build_op_end_payload(8, irp_ptr, 64, 0);
+                dispatch_test_file_io_record(&state, fileio_opcode::OP_END, &mut write_end);
+            }
+        }
+        assert_eq!(write_idx, write_irps.len());
+
+        let mut rundown = build_name_payload(8, 0x5001, r"\Device\HarddiskVolume3\rundown.txt");
+        dispatch_test_file_io_record(&state, fileio_opcode::FILE_RUNDOWN, &mut rundown);
+        let mut query_info = build_info_v3_payload(8, 0xE001, 0x5000, 0, 0, 1, 5, None);
+        dispatch_test_file_io_record(&state, fileio_opcode::QUERY_INFO, &mut query_info);
+        let mut non_mutating_set_info =
+            build_info_v3_payload(8, 0xE002, 0x5000, 0, 0, 1, 14, None);
+        dispatch_test_file_io_record(&state, fileio_opcode::SET_INFO, &mut non_mutating_set_info);
+        let mut unmatched_op_end = build_op_end_payload(8, 0xDEAD, 0, 0);
+        dispatch_test_file_io_record(&state, fileio_opcode::OP_END, &mut unmatched_op_end);
+
+        let (_, _, file_drops, callback_errors, _) = state.loss_snapshot();
+        assert_eq!(file_drops, 0);
+        assert_eq!(callback_errors, 0);
+
+        let mut drained = Vec::new();
+        while let Ok(raw) = file_rx.try_recv() {
+            let ptr_size = event_pointer_size(raw.flags);
+            let irp = peek_file_irp_ptr(raw.opcode, raw.version, ptr_size, &raw.user_data);
+            drained.push((raw.opcode, irp));
+        }
+
+        assert_eq!(
+            drained,
+            vec![
+                (fileio_opcode::WRITE, Some(0xA101)),
+                (fileio_opcode::OP_END, Some(0xA101)),
+                (fileio_opcode::WRITE, Some(0xA102)),
+                (fileio_opcode::OP_END, Some(0xA102)),
+                (fileio_opcode::WRITE, Some(0xA103)),
+                (fileio_opcode::OP_END, Some(0xA103)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn callback_file_queue_drop_counter_tracks_write_overflow_without_leaking_op_end() {
+        let (proc_tx, _proc_rx) = mpsc::channel(2);
+        let (file_tx, mut file_rx) = mpsc::channel(2);
+        let state = Arc::new(EtwCallbackState::new(proc_tx, None, Some(file_tx)));
+
+        for irp_ptr in [0xB101_u64, 0xB102, 0xB103] {
+            let mut payload = build_rw_v3_payload(8, 0, irp_ptr, 0x6000, 0, 1, 128, 0);
+            dispatch_test_file_io_record(&state, fileio_opcode::WRITE, &mut payload);
+        }
+
+        // Because 0xB103 overflowed the file queue, it was never recorded in active_file_irps,
+        // so its trailing OpEnd must be filtered before try_send and not inflate drop counts.
+        let mut overflow_op_end = build_op_end_payload(8, 0xB103, 128, 0);
+        dispatch_test_file_io_record(&state, fileio_opcode::OP_END, &mut overflow_op_end);
+
+        let (_, _, file_drops, callback_errors, _) = state.loss_snapshot();
+        assert_eq!(file_drops, 1);
+        assert_eq!(callback_errors, 0);
+
+        let mut retained_irps = Vec::new();
+        while let Ok(raw) = file_rx.try_recv() {
+            assert_eq!(raw.opcode, fileio_opcode::WRITE);
+            let ptr_size = event_pointer_size(raw.flags);
+            retained_irps.push(peek_file_irp_ptr(
+                raw.opcode,
+                raw.version,
+                ptr_size,
+                &raw.user_data,
+            ));
+        }
+        assert_eq!(retained_irps, vec![Some(0xB101), Some(0xB102)]);
     }
 }

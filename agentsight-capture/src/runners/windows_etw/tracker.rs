@@ -933,7 +933,8 @@ impl ProcessTracker {
     }
 
     pub(super) fn attribute_pid(&self, pid: u32, event_timestamp: Option<i64>) -> PidAttribution {
-        if pid == 0 {
+        // Windows ETW uses 0 (Idle) and u32::MAX (-1) when an event has no valid PID.
+        if pid == 0 || pid == u32::MAX {
             return PidAttribution::Filtered;
         }
         if self.ambiguous_parent_pids.contains_key(&pid) {

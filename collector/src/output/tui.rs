@@ -617,29 +617,49 @@ fn truncate_path(path: &str, max: usize) -> String {
     if path.len() <= max {
         return path.to_string();
     }
-    let mut components: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let sep = if path.contains('\\') && !path.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut components: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
     if components.len() <= 2 {
-        return format!("...{}", &path[path.len().saturating_sub(max - 3)..]);
+        let keep = max.saturating_sub(3);
+        let tail: String = path
+            .chars()
+            .rev()
+            .take(keep)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return format!("...{tail}");
     }
     let tail = components.split_off(components.len().saturating_sub(2));
-    let suffix = tail.join("/");
+    let suffix = format!("{}{}{}", tail[0], sep, tail[1]);
     if suffix.len() + 4 >= max {
-        return format!(".../{suffix}");
+        return format!("...{sep}{suffix}");
     }
     let budget = max - suffix.len() - 4;
     let head = components.first().copied().unwrap_or("");
     if head.len() <= budget {
-        format!("{head}/.../{suffix}")
+        format!("{head}{sep}...{sep}{suffix}")
     } else {
-        format!(".../{suffix}")
+        format!("...{sep}{suffix}")
     }
 }
 
 fn aggregate_to_dirs(items: &[(String, i64)]) -> Vec<(String, i64)> {
     let mut dir_counts = std::collections::BTreeMap::new();
     for (path, count) in items {
-        let dir = match path.rfind('/') {
-            Some(pos) if pos > 0 => &path[..pos],
+        let dir = match path.rfind(['/', '\\']) {
+            Some(pos) if pos > 0 => {
+                if path.as_bytes().get(pos - 1) == Some(&b':') {
+                    &path[..=pos]
+                } else {
+                    &path[..pos]
+                }
+            }
             _ => path.as_str(),
         };
         *dir_counts.entry(dir.to_string()).or_insert(0i64) += count;
@@ -769,4 +789,31 @@ fn format_token_value(value: Option<i64>) -> String {
     value
         .map(super::format::format_count)
         .unwrap_or_else(|| "-".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_truncation_and_dir_aggregation_handle_windows_and_posix_separators() {
+        assert_eq!(
+            truncate_path(r"C:\Users\EDY\workspace\src\main.rs", 28),
+            r"C:\...\src\main.rs"
+        );
+        assert_eq!(
+            truncate_path("/home/dev/workspace/src/main.rs", 28),
+            "home/.../src/main.rs"
+        );
+
+        let dirs = aggregate_to_dirs(&[
+            (r"C:\Users\EDY\repo\a.rs".to_string(), 3),
+            (r"C:\Users\EDY\repo\b.rs".to_string(), 2),
+            (r"C:\root.txt".to_string(), 1),
+            ("/tmp/work/c.rs".to_string(), 4),
+        ]);
+        assert!(dirs.contains(&(r"C:\Users\EDY\repo".to_string(), 5)));
+        assert!(dirs.contains(&(r"C:\".to_string(), 1)));
+        assert!(dirs.contains(&("/tmp/work".to_string(), 4)));
+    }
 }
