@@ -77,6 +77,7 @@ pub fn normalize_event(event: &Event, raw_event_id: String) -> CanonicalEvent {
 
     let mut method = data
         .get("method")
+        .or_else(|| data.get("rpc_method"))
         .and_then(|v| v.as_str())
         .map(String::from);
     let mut path = data.get("path").and_then(|v| v.as_str()).map(String::from);
@@ -210,7 +211,7 @@ pub fn normalize_event(event: &Event, raw_event_id: String) -> CanonicalEvent {
             _ => EventKind::Unknown,
         };
     } else if source == "stdio" || source == "stdiocap" {
-        kind = if data.get("rpc_method").is_some() {
+        kind = if data.get("rpc_method").is_some() || data.get("rpc_kind").is_some() {
             EventKind::StdioRpc
         } else {
             EventKind::StdioMessage
@@ -281,6 +282,7 @@ fn extract_request_id(data: &Value) -> Option<String> {
         .get("request_id")
         .or_else(|| data.get("requestId"))
         .or_else(|| data.get("requestID"))
+        .or_else(|| data.get("rpc_id"))
         .and_then(|v| v.as_str());
     if let Some(id) = direct {
         return Some(id.to_string());
@@ -362,13 +364,30 @@ fn build_summary(
             .get("stream")
             .and_then(|v| v.as_str())
             .map(|stream| format!("{} output", stream)),
+        EventKind::StdioRpc => {
+            let kind = data
+                .get("rpc_kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("message");
+            let method = data
+                .get("rpc_method")
+                .and_then(|v| v.as_str())
+                .or_else(|| data.get("rpc_tool_name").and_then(|v| v.as_str()));
+            Some(match method {
+                Some(method) => format!("stdio {} {}", kind, method),
+                None => format!("stdio {}", kind),
+            })
+        }
         _ => None,
     }
 }
 
 fn process_exit_summary(data: &Value) -> Option<String> {
     let exit_code = data.get("exit_code").and_then(|v| v.as_i64())?;
-    let mut summary = format!("exit code {}", exit_code);
+    let mut summary = match data.get("exit_signal").and_then(|v| v.as_i64()) {
+        Some(signal) if signal > 0 => format!("killed by signal {}", signal),
+        _ => format!("exit code {}", exit_code),
+    };
     if let Some(duration_ms) = data.get("duration_ms").and_then(|v| v.as_u64()) {
         summary.push_str(&format!(" ({}ms)", duration_ms));
     }
@@ -396,6 +415,18 @@ fn extract_sse_model(data: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn process_exit_summary_names_a_terminating_signal() {
+        assert_eq!(
+            process_exit_summary(&json!({"exit_code": 0, "exit_signal": 9, "duration_ms": 5})),
+            Some("killed by signal 9 (5ms)".to_string())
+        );
+        assert_eq!(
+            process_exit_summary(&json!({"exit_code": 3})),
+            Some("exit code 3".to_string())
+        );
+    }
 
     #[test]
     fn normalizes_anthropic_llm_request() {

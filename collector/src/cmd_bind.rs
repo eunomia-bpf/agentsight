@@ -2,7 +2,7 @@
 // Copyright (c) 2026 eunomia-bpf org.
 
 use crate::server::{WebServer, relay_client};
-use crate::shutdown_notify;
+use crate::shutdown;
 use crate::view::MaterializedView;
 use qrcode::QrCode;
 use qrcode::render::unicode;
@@ -101,7 +101,7 @@ pub(crate) async fn run_bind(
         eprintln!("Could not open a browser automatically; open the URL above.");
     }
 
-    shutdown_notify().notified().await;
+    shutdown::wait().await;
     if let Some(relay_handle) = relay_handle {
         relay_handle.abort();
     }

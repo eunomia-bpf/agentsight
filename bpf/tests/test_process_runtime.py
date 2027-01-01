@@ -8,8 +8,10 @@ import json
 from collections import Counter
 import os
 import re
+import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -342,6 +344,53 @@ def test_trace_fs_summary_events():
         tempdir.cleanup()
 
 
+def test_trace_fs_relative_paths_resolved():
+    """Relative fs paths carry their directory: dirfd for *at, cwd otherwise (#298)."""
+    sess = TracerSession("-m", "0", "--trace-fs", "--heartbeat", "1", wait_attach=0)
+    # A short base keeps every joined path well inside the 63-byte detail.
+    # Under /tmp this is often a tmpfs mount, so the walk crosses a mount.
+    base = os.path.realpath(tempfile.mkdtemp(prefix="as298-"))
+    a = os.path.join(base, "a")
+    b = os.path.join(a, "b")
+    old_cwd = os.getcwd()
+    fd = None
+    try:
+        os.makedirs(b)
+        for name in ("x", "z"):
+            open(os.path.join(b, name), "w").close()
+        open(os.path.join(a, "y"), "w").close()
+        fd = os.open(b, os.O_RDONLY | os.O_DIRECTORY)
+        sess.wait_probe_ready()
+        os.mkdir("m", dir_fd=fd)                                # mkdirat(fd, "m")
+        os.rename("z", "z2", src_dir_fd=fd, dst_dir_fd=fd)      # renameat(fd, .., fd, "z2")
+        os.unlink("x", dir_fd=fd)                               # unlinkat(fd, "x")
+        os.chdir(a)
+        os.unlink("y")                                          # unlink("y") / unlinkat(AT_FDCWD, "y")
+        os.chdir(old_cwd)
+        time.sleep(0.5)
+        sess.stop()
+        pid = os.getpid()
+        summaries = [e for e in sess.events()
+                     if e.get("event") == "SUMMARY" and e.get("pid") == pid]
+        expected = (
+            ("DIR_CREATE", b, os.path.join(b, "m")),
+            ("FILE_RENAME", b, os.path.join(b, "z2")),
+            ("FILE_DELETE", b, os.path.join(b, "x")),
+            ("FILE_DELETE", a, os.path.join(a, "y")),
+        )
+        for kind, detail, extra in expected:
+            assert_true(any(e.get("type") == kind and e.get("detail") == detail
+                            and e.get("extra") == extra for e in summaries),
+                        f"missing {kind} detail={detail} extra={extra}; observed "
+                        f"{[(e.get('type'), e.get('detail'), e.get('extra')) for e in summaries]}")
+    finally:
+        os.chdir(old_cwd)
+        if fd is not None:
+            os.close(fd)
+        sess.cleanup()
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def test_trace_net_summary_events():
     sess = TracerSession("-m", "0", "--trace-net")
     try:
@@ -423,6 +472,89 @@ def test_trace_net_summary_events():
                     f"accepted peer was not deduplicated: {peers}")
         assert_true(peers[0].get("address") == "127.0.0.1" and
                     peers[0].get("peer") == "127.0.0.1", f"missing accept addresses: {peers}")
+    finally:
+        sess.cleanup()
+
+
+def dns_query(name, qtype=1, flags=0x0100, qdcount=1):
+    wire = b"".join(bytes([len(label)]) + label.encode() for label in name.split(".") if label)
+    return (struct.pack(">HHHHHH", 0x1234, flags, qdcount, 0, 0, 0) + wire + b"\0"
+            + struct.pack(">HH", qtype, 1))
+
+
+def test_trace_dns_queries():
+    tag = f"t{uuid.uuid4().hex[:12]}"
+    sess = TracerSession("-m", "0", "--trace-dns")
+    try:
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for _ in range(3):
+            udp.sendto(dns_query(f"7b22656d61696c.{tag}.example"), ("127.0.0.1", 53))
+        udp.sendto(dns_query(f"aaaa.{tag}.example", qtype=28), ("127.0.0.1", 53))
+        udp.sendto(dns_query(f"other-port.{tag}.example"), ("127.0.0.1", 5353))
+        udp.sendto(dns_query(f"response.{tag}.example", flags=0x8180), ("127.0.0.1", 53))
+        udp.sendto(dns_query(f"cut.{tag}.example")[:-8], ("127.0.0.1", 53))
+        long_name = ".".join(["a" * 60] * 5) + f".{tag}.example"
+        udp.sendto(dns_query(long_name), ("127.0.0.1", 53))
+        udp.close()
+
+        # Nothing listens on 127.0.0.2:53, so the ICMP port-unreachable for a
+        # send on a connected socket makes its next send fail with
+        # ECONNREFUSED. Use one connected socket per send.
+        connected = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        connected.connect(("127.0.0.2", 53))
+        connected.send(dns_query(f"connected.{tag}.example", qtype=16))
+        connected.close()
+        connected = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        connected.connect(("127.0.0.2", 53))
+        connected.sendmsg([dns_query(f"sendmsg.{tag}.example", qtype=65)])
+        connected.close()
+
+        try:
+            udp6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            udp6.sendto(dns_query(f"v6.{tag}.example", qtype=28), ("::1", 53))
+            udp6.sendto(dns_query(f"mapped.{tag}.example"), ("::ffff:127.0.0.1", 53))
+            udp6.close()
+            have_v6 = True
+        except OSError:
+            have_v6 = False
+
+        time.sleep(0.5)
+        sess.stop()
+        events = [e for e in sess.events()
+                  if e.get("type") == "DNS_QUERY" and (tag in e.get("qname", "")
+                                                       or e.get("qname", "").startswith("a" * 60 + "."))]
+        by_name = {e["qname"].split(f".{tag}")[0]: e for e in events}
+
+        exfil = by_name.get("7b22656d61696c")
+        assert_true(exfil and exfil["count"] == 3 and exfil["qtype"] == "A"
+                    and exfil["server"] == "127.0.0.1:53" and exfil["protocol"] == "udp"
+                    and exfil["qname"] == f"7b22656d61696c.{tag}.example."
+                    and exfil["detail"] == exfil["qname"]
+                    and not exfil["truncated"] and not exfil["malformed"],
+                    f"repeated question not aggregated: {exfil}")
+        assert_true(by_name.get("aaaa", {}).get("qtype") == "AAAA", f"missing AAAA: {events}")
+        assert_true("other-port" not in by_name, f"non-DNS port reported: {events}")
+        assert_true(by_name.get("response", {}).get("malformed") is True,
+                    f"response to port 53 not marked malformed: {events}")
+        cut = by_name.get("cut")
+        assert_true(cut and cut["malformed"] and not cut["truncated"] and "qtype" not in cut,
+                    f"short packet not marked malformed: {cut}")
+        long_events = [e for e in events if e["qname"].startswith("a" * 60)]
+        assert_true(len(long_events) == 1 and long_events[0]["truncated"]
+                    and not long_events[0]["malformed"] and "qtype" not in long_events[0],
+                    f"long name not marked truncated: {long_events}")
+        assert_true(by_name.get("connected", {}).get("server") == "127.0.0.2:53"
+                    and by_name["connected"].get("qtype") == "TXT",
+                    f"connected-socket send missing: {events}")
+        assert_true(by_name.get("sendmsg", {}).get("qtype") == "HTTPS",
+                    f"sendmsg missing: {events}")
+        if have_v6:
+            assert_true(by_name.get("v6", {}).get("server") == "[::1]:53",
+                        f"IPv6 question missing: {events}")
+            mapped = [e for e in events if e["qname"].startswith("mapped.")]
+            assert_true(len(mapped) == 1 and mapped[0]["server"] == "127.0.0.1:53"
+                        and mapped[0]["count"] == 1,
+                        f"v4-mapped question not reported exactly once: {mapped}")
     finally:
         sess.cleanup()
 
@@ -665,7 +797,9 @@ TESTS = [
     test_session_filter_tracks_session_tree_only,
     test_filter_mode_without_selector_does_not_fallback,
     test_trace_fs_summary_events,
+    test_trace_fs_relative_paths_resolved,
     test_trace_net_summary_events,
+    test_trace_dns_queries,
     test_resolved_file_access,
     test_probe_heartbeat,
     test_pid_namespace_filter,

@@ -129,6 +129,7 @@ fn import_observed_process_nodes(
             argv: Vec::new(),
             cwd: None,
             exit_code: None,
+            exit_signal: None,
             status: Some("observed".to_string()),
             view_source: "sqlite".to_string(),
             confidence: Some(0.5),
