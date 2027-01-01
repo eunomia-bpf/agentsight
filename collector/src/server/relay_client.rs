@@ -37,7 +37,11 @@ fn install_tls_provider() -> Result<(), Box<dyn Error + Send + Sync>> {
     if rustls::crypto::CryptoProvider::get_default().is_some() {
         return Ok(());
     }
-    rustls::crypto::ring::default_provider()
+    // rustls 0.23.48 deprecates the ring-only provider (no post-quantum
+    // algorithms); this build selects `ring` explicitly, so install it as-is.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    provider
         .install_default()
         .map_err(|_| "could not install the AgentSight relay TLS provider".into())
 }

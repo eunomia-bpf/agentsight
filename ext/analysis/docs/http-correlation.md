@@ -44,9 +44,10 @@ bytes buffered so far.
   correlation records for affected streams.
 * The stage-2 baseline converts complete HTTP bodies into SSE aggregates while
   preserving exchange evidence. [Stage 3](sse-aggregation.md) additionally binds
-  known, uncompressed SSE responses at header completion and emits incremental
-  body chunks for bounded aggregation by exchange. Ordinary HTTP, compressed
-  bodies, and legacy routing retain their complete-body paths.
+  known SSE responses (uncompressed, or with one gzip/deflate/br/zstd coding
+  decoded incrementally by `HTTPDecompressor`) at header completion and emits
+  incremental body chunks for bounded aggregation by exchange. Ordinary HTTP,
+  other compressed bodies, and legacy routing retain their complete-body paths.
 
 ## Derived event fields
 
@@ -89,17 +90,34 @@ prefix that was seen (start line, parsed headers, body prefix) with
 `truncated`. Requests still enter the exchange FIFO, so their responses pair
 normally. When the message has a declared Content-Length and the record reports
 how many bytes it lost (`bytes_lost`), the parser discards exactly the rest of
-that body and the connection stays usable for later requests. Otherwise (chunked
-or close-delimited framing, an unreported or too-large loss, a loss that left no
-visible message start) the framing cannot be realigned: the connection's
-pending exchanges are terminated as `truncated` and matching stops until the
-connection is retired. Non-HTTP/1 protocols (HTTP/2 frames, WebSocket
-compression state) stop matching on any truncated record.
+that body and the connection stays usable for later requests. A chunked message
+that passes the 1 MiB cap is followed the same way: the rest of its body is
+discarded chunk by chunk up to the zero chunk and its trailers. That also holds
+when the record reports how many bytes it lost and they all fall inside one
+chunk's data, because no chunk-size line can be among them.
+Otherwise (a chunked loss that may cover a chunk-size line, an unreported or
+too-large loss, a loss that left no visible message start) the framing cannot
+be realigned: the connection's pending exchanges are terminated as `truncated`
+and matching stops until the connection is retired. A close-delimited response
+also stops matching once it is cut or passes the cap; nothing is lost by that,
+because its body runs to the close and no later exchange can follow it on the
+same connection.
+
+On an HTTP/2 connection already being parsed, a truncated record that reports
+`bytes_lost` keeps the connection matching when all lost bytes fall inside the
+payload of the DATA frame the kept bytes end in: no frame header and no HPACK
+block can be among them. The rest of that frame is discarded, and the stream
+ends with a `capture_loss` terminal record instead of a response. Its later
+frames are consumed without being emitted; HEADERS on it are still decoded so
+the connection's HPACK state stays in step. Other streams on the connection
+keep pairing. Any other truncated HTTP/2 record (an unreported loss, or one
+that may cover a frame header) stops matching the connection, and so does any
+truncated record for WebSocket compression state.
 
 The ring-buffer failure counter is tracer-wide. A changed counter, including
 the final `CAPTURE_LOSS` record, invalidates all currently active connections'
 pending parser state. A truncated TLS payload invalidates its connection unless
-the HTTP/1 Content-Length recovery described above can realign it. Incremental
+the HTTP/1 or HTTP/2 recovery described above can realign it. Incremental
 SSE conservatively terminates as partial on truncation; it does not introduce
 additional framing recovery.
 Those connection lifetimes stop protocol matching until retirement; raw input
@@ -124,6 +142,23 @@ databases synthesize nulls for absent columns. OTel includes the corresponding
 evidence attributes when present. Existing request/response payloads remain
 unchanged; no historical rows are retrospectively re-correlated.
 
+## Rollback switch
+
+Connection-aware correlation is on by default. Setting
+`AGENTSIGHT_CORRELATION_V2=0` (also `false`, `off` or `no`) in the
+environment of the process that runs the analyzers turns it off for that
+process: every TLS event is treated as if it carried no transport identity,
+so it takes the legacy per-`(pid, tid)` path described above, including the
+raw SSE parsing used for rustls captures. Its evidence is labeled
+`legacy_pid_tid_single`, `inferred` and `correlation_version` 1, so rows
+written with the switch set are distinguishable from exact ones. The variable
+is read once per process; a warning is logged when it disables the path. It is
+meant for comparing results or working around a regression, not as a
+long-term mode: incremental SSE binding, HTTP/2 stream separation and
+connection close handling all depend on the transport identity it ignores.
+With `sudo`, pass it through, for example
+`sudo AGENTSIGHT_CORRELATION_V2=0 ./agentsight record -- <command>`.
+
 ## Limits
 
 This is passive reconstruction, not a full HTTP endpoint. Capture starting
@@ -134,13 +169,13 @@ from TLS handles alone. A new opaque ID is not proof of a new TCP connection.
 State is bounded: 1,024 active connections, 1,024 HTTP/2 streams/pending header
 blocks per connection, 64 KiB header blocks, 1 MiB HTTP/2 bodies, and a 1 MiB
 HTTP/1 message prefix per direction (beyond it the message is emitted with
-`body_truncated`; a chunked or close-delimited message over the cap cannot be
-realigned and stops matching the connection). Buffered fragment provenance is capped at 4,096 entries per
+`body_truncated`; a Content-Length or chunked message over the cap is skipped
+to its end, and a close-delimited one runs to the connection's close). Buffered fragment provenance is capped at 4,096 entries per
 direction, and HTTP/1 pending request queues at 1,024. Materialization retains
 at most 16,384 pending exchanges with a
 five-minute expiry. Exceeding limits produces terminal evidence rather than a
-successful association. Stage 3 drains uncompressed SSE incrementally, allowing
-the overall response to exceed the HTTP whole-message bound, but a single
-HTTP/1 transfer chunk still needs complete framing within the buffer. SSE has
+successful association. Stage 3 drains SSE incrementally, allowing
+the overall response, and a single HTTP/1 transfer chunk within it, to exceed
+the HTTP whole-message bound. SSE has
 its own [retention limits and partial-result contract](sse-aggregation.md);
 large/long-running or interrupted calls can still be partial or unlinked.

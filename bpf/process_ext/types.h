@@ -28,6 +28,30 @@ struct agg_value {
 	char extra[MAX_FILENAME_LEN];
 };
 
+/* One DNS question a traced process sent over UDP to port 53. The question
+ * is kept in wire form (length-prefixed labels) so the kernel side only
+ * has to find where the name ends; userspace renders it. */
+#define DNS_QNAME_CAP 256
+
+enum dns_query_flags {
+	DNS_QUERY_TRUNCATED = 1, /* the name continues past DNS_QNAME_CAP */
+	DNS_QUERY_MALFORMED = 2, /* not a well-formed query with a question */
+};
+
+struct dns_key {
+	__u64 process_start_ns;
+	__u64 cgroup_id;
+	__u32 pid;
+	__u32 pidns;
+	__u16 server_port;
+	__u16 qtype;      /* valid only when the name ended inside the packet */
+	__u16 qname_len;  /* wire bytes stored in qname */
+	__u8 family;      /* 2 = AF_INET, 10 = AF_INET6 */
+	__u8 flags;       /* enum dns_query_flags */
+	__u8 server[16];  /* IPv4 in the first 4 bytes */
+	__u8 qname[DNS_QNAME_CAP];
+};
+
 struct exit_mem_info {
 	__u64 hiwater_rss;
 };
@@ -43,6 +67,7 @@ enum process_ext_event_type {
 	EVENT_TYPE_NET_LISTEN = 21,
 	EVENT_TYPE_NET_CONNECT = 22,
 	EVENT_TYPE_NET_ACCEPT = 23,
+	EVENT_TYPE_DNS_QUERY = 24,
 	EVENT_TYPE_PGRP_CHANGE = 30,
 	EVENT_TYPE_SESSION_CREATE = 31,
 	EVENT_TYPE_SIGNAL_SEND = 32,

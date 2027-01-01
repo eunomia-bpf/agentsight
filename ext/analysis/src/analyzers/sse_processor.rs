@@ -2,7 +2,7 @@
 // Copyright (c) 2026 eunomia-bpf org.
 
 use super::capture_metadata::CaptureMetadataAccumulator;
-use super::connection_registry::has_transport_identity;
+use super::connection_registry::{correlation_v2_enabled, has_transport_identity};
 use super::{Analyzer, AnalyzerError};
 use crate::event::Event;
 use crate::runners::EventStream;
@@ -21,6 +21,7 @@ pub struct SSEProcessor {
     timeout_ms: u64,
     max_buffers: usize,
     defer_transport_to_http: bool,
+    connection_aware: bool,
 }
 
 impl Default for SSEProcessor {
@@ -128,6 +129,7 @@ impl SSEProcessor {
             timeout_ms,
             max_buffers: MAX_BUFFERS,
             defer_transport_to_http: false,
+            connection_aware: correlation_v2_enabled(),
         }
     }
 
@@ -205,6 +207,12 @@ impl SSEProcessor {
     /// Use in an HTTP analyzer chain; standalone raw SSE mode stays compatible.
     pub fn defer_transport_to_http(mut self) -> Self {
         self.defer_transport_to_http = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_correlation_v2(mut self, enabled: bool) -> Self {
+        self.connection_aware = enabled;
         self
     }
 
@@ -1219,7 +1227,9 @@ impl Analyzer for SSEProcessor {
         let sse_buffers = Arc::clone(&self.sse_buffers);
         let timeout_ms = self.timeout_ms;
         let max_buffers = self.max_buffers;
-        let defer_transport_to_http = self.defer_transport_to_http;
+        // With the rollback switch set, HTTPParser treats identity events as
+        // legacy input, so they are parsed here exactly like rustls captures.
+        let defer_transport_to_http = self.defer_transport_to_http && self.connection_aware;
 
         let mut exact_streams = sse_stream::StreamingSSE::new(timeout_ms, max_buffers);
         let routed = async_stream::stream! {

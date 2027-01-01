@@ -8,18 +8,15 @@ use clap_complete::{Shell, generate};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Mutex, OnceLock};
 use tokio::signal;
-use tokio::sync::Notify;
 
 pub(crate) use agentsight_capture::{
-    analyzers, binary_extractor, binary_resolver, event, model, runners, sinks, text,
+    analyzers, binary_extractor, binary_resolver, event, model, runners, shutdown, sinks, text,
 };
 
 mod cli_db;
+mod cmd_archive;
 mod cmd_bind;
 mod cmd_debug;
 mod cmd_exec;
@@ -53,8 +50,6 @@ use output::{print_record_session_db_error, print_report_local_sessions_warning}
 use server::container_bridge::run_stdio_bridge;
 use sources::session_db::{latest_session_db, run_db_list};
 
-static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
 static TUI_DIAGNOSTICS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 
 struct TuiDiagnosticWriter;
@@ -102,15 +97,6 @@ pub(crate) fn recent_tui_diagnostics(limit: usize) -> Vec<String> {
     out
 }
 
-fn shutdown_notify() -> Arc<Notify> {
-    SHUTDOWN_NOTIFY
-        .get_or_init(|| Arc::new(Notify::new()))
-        .clone()
-}
-
-pub(crate) fn shutdown_requested() -> bool {
-    SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
-}
 
 fn interactive_terminal_available() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
@@ -159,13 +145,14 @@ async fn setup_signal_handler(suppress_terminal_output: bool) {
 }
 
 fn notify_shutdown(suppress_terminal_output: bool) {
+    shutdown::request();
     if !suppress_terminal_output {
-        println!("\n\nReceived shutdown signal, shutting down...");
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "\n\nReceived shutdown signal, shutting down...");
+        drop(stdout);
         print_global_http_filter_metrics();
         print_global_ssl_filter_metrics();
     }
-    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
-    shutdown_notify().notify_waiters();
 }
 
 #[derive(Parser)]
@@ -277,7 +264,10 @@ enum Commands {
     /// Record a command, or attach to an already-running agent by command name or PID.
     /// Examples: sudo agentsight record -- claude     (or)  sudo agentsight record -c claude
     Record {
-        /// Process command filter, e.g. claude, codex, codebuddy, node, python
+        /// Process name filter (the kernel `comm`, at most 15 characters), e.g. claude,
+        /// codex, codebuddy, node, python3. This is the executable's name, not a command
+        /// line: `-c "python3 app.py"` matches nothing. To launch and trace a command,
+        /// use `record -- python3 app.py`.
         #[arg(short = 'c', long, conflicts_with = "pid")]
         comm: Option<String>,
         /// Process PID filter
@@ -377,6 +367,36 @@ enum ReportCommands {
         #[arg(short, long)]
         output: String,
         /// Maximum audit events to include
+        #[arg(long, default_value_t = 10_000)]
+        audit_limit: usize,
+    },
+    /// Upload a completed capture database (and optionally its snapshot) to
+    /// S3 or an S3-compatible store, using the standard AWS credential chain
+    Archive {
+        /// SQLite database path (defaults to the latest agentsight-*.db)
+        #[arg(long)]
+        db: Option<String>,
+        /// Destination as s3://bucket/prefix
+        destination: String,
+        /// S3-compatible endpoint URL (default: AWS S3, or AWS_ENDPOINT_URL)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Bucket region (default: AWS_REGION / AWS_DEFAULT_REGION, else us-east-1)
+        #[arg(long)]
+        region: Option<String>,
+        /// Gzip each object before upload
+        #[arg(long)]
+        gzip: bool,
+        /// Server-side encryption to request
+        #[arg(long, value_enum)]
+        sse: Option<cmd_archive::SseArg>,
+        /// KMS key id or ARN for --sse aws:kms (default: the bucket's KMS key)
+        #[arg(long)]
+        sse_kms_key_id: Option<String>,
+        /// Also upload the JSON snapshot that `report export` writes
+        #[arg(long)]
+        snapshot: bool,
+        /// Maximum audit events to include in the snapshot
         #[arg(long, default_value_t = 10_000)]
         audit_limit: usize,
     },
@@ -563,6 +583,38 @@ async fn run_report(
                 *audit_limit,
             )?;
         }
+        Some(ReportCommands::Archive {
+            db: own,
+            destination,
+            endpoint,
+            region,
+            gzip,
+            sse,
+            sse_kms_key_id,
+            snapshot,
+            audit_limit,
+        }) => {
+            let db = own
+                .as_ref()
+                .or(db.as_ref())
+                .cloned()
+                .or_else(latest_session_db)
+                .ok_or(
+                    "no capture database found; pass --db <path> (see `agentsight report list`)",
+                )?;
+            cmd_archive::run_archive(cmd_archive::ArchiveOptions {
+                db,
+                destination: destination.clone(),
+                endpoint: endpoint.clone(),
+                region: region.clone(),
+                gzip: *gzip,
+                sse: *sse,
+                sse_kms_key_id: sse_kms_key_id.clone(),
+                snapshot: *snapshot,
+                audit_limit: *audit_limit,
+            })
+            .await?;
+        }
         Some(ReportCommands::Serve {
             db: own,
             server_port,
@@ -590,7 +642,7 @@ async fn run_report_serve(
         start_web_server_if_enabled(true, listen, server_port, view, db.map(str::to_string))
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-    shutdown_notify().notified().await;
+    shutdown::wait().await;
     Ok(())
 }
 

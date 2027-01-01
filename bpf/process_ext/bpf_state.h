@@ -70,6 +70,29 @@ struct {
 	__type(value, u64);
 } listen_socket_map SEC(".maps");
 
+/* DNS questions, aggregated per process, server, name, type and flags. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct dns_key);
+	__type(value, struct agg_value);
+} dns_agg_map SEC(".maps");
+
+#define DNS_HDR_LEN 12
+#define DNS_PKT_CAP 512 /* power of two; holds header + DNS_QNAME_CAP + qtype/qclass */
+
+struct dns_scratch {
+	struct dns_key key;
+	__u8 pkt[DNS_PKT_CAP];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct dns_scratch);
+} dns_scratch_map SEC(".maps");
+
 const volatile bool filter_pids = false;
 const volatile bool filter_cgroup = false;
 const volatile bool filter_cgroup_children = false;
@@ -78,6 +101,7 @@ const volatile unsigned long long target_pidns_dev = 0;
 const volatile unsigned long long target_pidns_ino = 0;
 const volatile bool trace_fs_mutations = false;
 const volatile bool trace_network = false;
+const volatile bool trace_dns = false;
 const volatile bool trace_signals = false;
 const volatile bool trace_memory = false;
 const volatile bool trace_cow = false;

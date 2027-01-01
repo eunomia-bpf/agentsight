@@ -52,6 +52,10 @@ struct HTTP1ConnectionState {
     /// before parsing resumes, per direction.
     request_skip: usize,
     response_skip: usize,
+    /// The chunked framing of a message already emitted truncated, followed
+    /// without keeping its bytes, per direction.
+    request_chunked_skip: Option<ChunkedSkip>,
+    response_chunked_skip: Option<ChunkedSkip>,
     pending: VecDeque<(String, bool)>,
     next_request_seq: u64,
     // These slots follow TLS direction, not HTTP message type: a server
@@ -64,6 +68,10 @@ struct HTTP1SseStream {
     message: HTTPMessage,
     chunked: bool,
     remaining: Option<usize>,
+    /// Data bytes of the current transfer chunk not yet drained, and whether
+    /// that chunk's closing CRLF is still to come.
+    chunk_left: usize,
+    chunk_open: bool,
     metadata: MessageMetadata,
 }
 
@@ -157,6 +165,16 @@ struct HTTP2State {
     streams: HashMap<u32, HTTP2StreamState>,
     pending_headers: HashMap<(HTTP2Direction, u32), PendingHTTP2Headers>,
     goaway_last_stream_id: Option<u32>,
+    /// Bytes of a DATA frame cut by capture loss that must be discarded
+    /// before the next frame header, per direction.
+    request_skip: usize,
+    response_skip: usize,
+    /// Directions of streams whose DATA was cut by capture loss. Their later
+    /// frames are consumed (HEADERS still update HPACK) but not emitted.
+    lost_streams: HashSet<(HTTP2Direction, u32)>,
+    /// Set when a truncated record could not be realigned to a frame
+    /// boundary; the caller then stops matching the connection.
+    loss_unrecoverable: bool,
 }
 
 #[derive(Default)]
@@ -183,6 +201,10 @@ impl Default for HTTP2State {
             streams: HashMap::new(),
             pending_headers: HashMap::new(),
             goaway_last_stream_id: None,
+            request_skip: 0,
+            response_skip: 0,
+            lost_streams: HashSet::new(),
+            loss_unrecoverable: false,
         }
     }
 }
@@ -234,6 +256,12 @@ impl HTTPParser {
             quarantined: HashSet::new(),
             last_loss_count: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_correlation_v2(mut self, enabled: bool) -> Self {
+        self.registry.set_connection_aware(enabled);
+        self
     }
 
     /// Disable raw data inclusion
@@ -487,14 +515,27 @@ impl HTTPParser {
                 ) {
                     Http1Scan::Complete {
                         message, consumed, ..
-                    } => Some((message, consumed, false)),
+                    } => Some((message, consumed, None)),
                     Http1Scan::Incomplete if !head_request => {
                         parse_closed_chunked_response(&state.response_buffer)
-                            .map(|message| (message, state.response_buffer.len(), true))
+                            .map(|message| {
+                                (message, state.response_buffer.len(), Some(TRUNCATION_CLOSED_CHUNKED))
+                            })
+                            .or_else(|| {
+                                closed_content_length_response(&state.response_buffer).map(
+                                    |message| {
+                                        (
+                                            message,
+                                            state.response_buffer.len(),
+                                            Some(TRUNCATION_CLOSED_CONTENT_LENGTH),
+                                        )
+                                    },
+                                )
+                            })
                     }
                     _ => None,
                 };
-                if let Some((message, consumed, closed_before_last_chunk)) = completed {
+                if let Some((message, consumed, closed_truncation)) = completed {
                     let mut metadata = MessageMetadata::default();
                     state.response_metadata.consume(consumed, &mut metadata);
                     let mut original = event.clone();
@@ -520,11 +561,10 @@ impl HTTPParser {
                         None,
                     );
                     response.data["completion_reason"] = serde_json::json!("closed");
-                    if closed_before_last_chunk {
+                    if let Some(reason) = closed_truncation {
                         response.data["end_stream"] = serde_json::json!(false);
                         response.data["body_truncated"] = serde_json::json!(true);
-                        response.data["body_truncation_reason"] =
-                            serde_json::json!("closed_before_last_chunk");
+                        response.data["body_truncation_reason"] = serde_json::json!(reason);
                         response.data["body_captured_bytes"] =
                             serde_json::json!(body_captured_bytes);
                     }
@@ -692,9 +732,12 @@ impl HTTPParser {
                 .get("bytes_lost")
                 .and_then(serde_json::Value::as_u64)
                 .is_some_and(|n| n > 0);
+        // An HTTP/2 connection already being parsed handles a cut record
+        // itself: a loss inside one DATA frame's payload can be skipped.
         if connection.exact
             && capture_cut
             && !self.http1.contains_key(&connection.id)
+            && !self.http2.contains_key(&connection.id)
             && !looks_like_http1_fragment(&data_bytes)
         {
             terminal_events.extend(self.terminate_connection_state(
@@ -720,6 +763,7 @@ impl HTTPParser {
             if let Some(events) =
                 state.handle_event(&connection, &event, &data_bytes, self.include_raw_data)
             {
+                let loss_unrecoverable = std::mem::take(&mut state.loss_unrecoverable);
                 let unreliable = events
                     .iter()
                     .find_map(|output| {
@@ -731,8 +775,12 @@ impl HTTPParser {
                                 matches!(*reason, "protocol_error" | "truncated" | "evicted")
                             })
                     })
-                    .map(str::to_string);
+                    .map(str::to_string)
+                    .or_else(|| loss_unrecoverable.then(|| "capture_loss".to_string()));
                 terminal_events.extend(events);
+                if loss_unrecoverable {
+                    terminal_events.push(event.clone());
+                }
                 if let Some(reason) = unreliable {
                     terminal_events.extend(self.terminate_connection_state(
                         &event,
@@ -823,6 +871,8 @@ pub(crate) struct Http1Truncation {
 
 const TRUNCATION_BODY_LIMIT: &str = "body_limit";
 const TRUNCATION_CAPTURE: &str = "capture_truncated";
+const TRUNCATION_CLOSED_CHUNKED: &str = "closed_before_last_chunk";
+const TRUNCATION_CLOSED_CONTENT_LENGTH: &str = "closed_before_content_length";
 
 impl HTTP1ConnectionState {
     fn handle_event(
@@ -865,19 +915,26 @@ impl HTTP1ConnectionState {
             response_metadata,
             request_skip,
             response_skip,
+            request_chunked_skip,
+            response_chunked_skip,
             pending,
             next_request_seq,
             request_sse,
             response_sse,
         } = self;
-        let (buffer, metadata, skip, sse) = match direction {
-            HTTP2Direction::Request => {
-                (request_buffer, request_metadata, request_skip, request_sse)
-            }
+        let (buffer, metadata, skip, chunked_skip, sse) = match direction {
+            HTTP2Direction::Request => (
+                request_buffer,
+                request_metadata,
+                request_skip,
+                request_chunked_skip,
+                request_sse,
+            ),
             HTTP2Direction::Response => (
                 response_buffer,
                 response_metadata,
                 response_skip,
+                response_chunked_skip,
                 response_sse,
             ),
         };
@@ -901,6 +958,36 @@ impl HTTP1ConnectionState {
                     }
                 }
                 return Some(outcome);
+            }
+        }
+        // The rest of a chunked body that was already emitted truncated is
+        // discarded by following its framing up to the end of the message.
+        if let Some(state) = chunked_skip.as_mut() {
+            match state.feed(bytes) {
+                ChunkedSkipStep::Done(_) if truncated => {
+                    // The message ended inside the kept bytes, so the lost
+                    // bytes belong to whatever came after it.
+                    *chunked_skip = None;
+                    outcome.unreliable = Some("truncated");
+                    return Some(outcome);
+                }
+                ChunkedSkipStep::Done(consumed) => {
+                    *chunked_skip = None;
+                    bytes = &bytes[consumed..];
+                }
+                ChunkedSkipStep::More => {
+                    if truncated && !bytes_lost.is_some_and(|lost| state.lose(lost)) {
+                        // The lost bytes may hold chunk framing.
+                        *chunked_skip = None;
+                        outcome.unreliable = Some("truncated");
+                    }
+                    return Some(outcome);
+                }
+                ChunkedSkipStep::Malformed => {
+                    *chunked_skip = None;
+                    outcome.unreliable = Some("protocol_error");
+                    return Some(outcome);
+                }
             }
         }
 
@@ -940,6 +1027,11 @@ impl HTTP1ConnectionState {
                         Ok(Some((payload, consumed, ended))) => {
                             metadata.consume(consumed, &mut stream.metadata);
                             buffer.drain(..consumed);
+                            // Framing alone (a size line or a CRLF) is not a
+                            // body chunk.
+                            if payload.is_empty() && !ended {
+                                continue;
+                            }
                             outcome.events.push(stream.event(
                                 event,
                                 tid,
@@ -1074,6 +1166,25 @@ impl HTTP1ConnectionState {
         }
         let framing = http1_partial_framing(buffer);
         let have = buffer.len();
+        // A chunked body can still be followed to its end when nothing was
+        // lost, or when the lost bytes fall inside one chunk's data: start
+        // from the body bytes already buffered.
+        let chunked_state = match framing {
+            PartialFraming::Chunked { body_start } => {
+                let mut state = ChunkedSkip::default();
+                match state.feed(&buffer[body_start..]) {
+                    ChunkedSkipStep::More
+                        if !truncated || bytes_lost.is_some_and(|lost| state.lose(lost)) =>
+                    {
+                        Some(state)
+                    }
+                    ChunkedSkipStep::More => None,
+                    // A complete message would have been scanned as one.
+                    ChunkedSkipStep::Done(_) | ChunkedSkipStep::Malformed => None,
+                }
+            }
+            _ => None,
+        };
         let retained = &buffer[..have.min(MAX_HTTP1_BUFFER_BYTES)];
         if let Some((message, body_captured_bytes)) = truncated_http1_message(retained) {
             let message_event = event_with_consumed_metadata(event, metadata, have);
@@ -1115,7 +1226,12 @@ impl HTTP1ConnectionState {
                     }
                 }
             }
-            PartialFraming::Unknown => outcome.unreliable = Some("truncated"),
+            PartialFraming::Chunked { .. } if chunked_state.is_some() => {
+                *chunked_skip = chunked_state;
+            }
+            PartialFraming::Chunked { .. } | PartialFraming::Unknown => {
+                outcome.unreliable = Some("truncated")
+            }
         }
         Some(outcome)
     }
@@ -1212,15 +1328,20 @@ impl HTTP1SseStream {
     }
 }
 
-fn is_uncompressed_sse(headers: &HashMap<String, String>) -> bool {
+/// An SSE response streamed as body chunks: uncompressed, or with one
+/// content coding that `HTTPDecompressor` can decode incrementally.
+fn is_streamed_sse(headers: &HashMap<String, String>) -> bool {
     headers.get("content-type").is_some_and(|value| {
         value
             .split(';')
             .next()
             .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-    }) && headers
-        .get("content-encoding")
-        .is_none_or(|value| value.eq_ignore_ascii_case("identity"))
+    }) && headers.get("content-encoding").is_none_or(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "identity" | "gzip" | "x-gzip" | "deflate" | "br" | "zstd"
+        )
+    })
 }
 
 fn start_http1_sse(buffer: &[u8]) -> Option<(HTTP1SseStream, usize)> {
@@ -1234,7 +1355,7 @@ fn start_http1_sse(buffer: &[u8]) -> Option<(HTTP1SseStream, usize)> {
         || !message
             .status_code
             .is_some_and(|code| code >= 200 && code != 204 && code != 304)
-        || !is_uncompressed_sse(&message.headers)
+        || !is_streamed_sse(&message.headers)
     {
         return None;
     }
@@ -1251,26 +1372,55 @@ fn start_http1_sse(buffer: &[u8]) -> Option<(HTTP1SseStream, usize)> {
             message,
             chunked,
             remaining,
+            chunk_left: 0,
+            chunk_open: false,
             metadata: MessageMetadata::default(),
         },
         consumed,
     ))
 }
 
-// Return at most one transfer chunk. The caller retains unconsumed framing and
-// loops so a following keep-alive response in the same TLS record is not lost.
+// Return at most one transfer chunk, or the part of it that has arrived. The
+// caller retains unconsumed framing and loops so a following keep-alive
+// response in the same TLS record is not lost.
 fn drain_http1_sse(
     buffer: &[u8],
     state: &mut HTTP1SseStream,
 ) -> Result<Option<(Vec<u8>, usize, bool)>, ()> {
     if state.chunked {
-        let Some(line_end) = find_crlf(buffer, 0) else {
+        // A chunk larger than what has arrived is drained as its data comes
+        // in, so its size is not bounded by the HTTP/1 buffer.
+        if state.chunk_left > 0 {
+            let take = state.chunk_left.min(buffer.len());
+            state.chunk_left -= take;
+            return Ok((take > 0).then(|| (buffer[..take].to_vec(), take, false)));
+        }
+        let mut offset = 0;
+        if state.chunk_open {
+            match buffer.get(..2) {
+                None => return Ok(None),
+                Some(b"\r\n") => offset = 2,
+                Some(_) => return Err(()),
+            }
+        }
+        let Some(line_end) = find_crlf(buffer, offset) else {
+            if offset > 0 {
+                state.chunk_open = false;
+                return Ok(Some((Vec::new(), offset, false)));
+            }
             return Ok(None);
         };
-        let size = parse_chunk_size(&buffer[..line_end]).ok_or(())?;
+        let size = parse_chunk_size(&buffer[offset..line_end]).ok_or(())?;
         if size == 0 {
-            return match chunked_message_end(buffer, 0) {
-                ChunkedEnd::Complete(end) => Ok(Some((Vec::new(), end, true))),
+            return match chunked_message_end(buffer, offset) {
+                ChunkedEnd::Complete(end) => {
+                    state.chunk_open = false;
+                    Ok(Some((Vec::new(), end, true)))
+                }
+                ChunkedEnd::Incomplete if offset > 0 => {
+                    state.chunk_open = false;
+                    Ok(Some((Vec::new(), offset, false)))
+                }
                 ChunkedEnd::Incomplete => Ok(None),
                 ChunkedEnd::Malformed => Err(()),
             };
@@ -1279,11 +1429,20 @@ fn drain_http1_sse(
         let end = start.checked_add(size).ok_or(())?;
         let consumed = end.checked_add(2).ok_or(())?;
         if consumed > buffer.len() {
-            return Ok(None);
+            // Drain the data that has arrived; the CRLF is checked later.
+            let take = buffer.len().min(end) - start;
+            state.chunk_left = size - take;
+            state.chunk_open = true;
+            return Ok(Some((
+                buffer[start..start + take].to_vec(),
+                start + take,
+                false,
+            )));
         }
         if &buffer[end..consumed] != b"\r\n" {
             return Err(());
         }
+        state.chunk_open = false;
         Ok(Some((buffer[start..end].to_vec(), consumed, false)))
     } else {
         let take = state.remaining.unwrap_or(buffer.len()).min(buffer.len());
@@ -1423,7 +1582,9 @@ enum PartialFraming {
     /// Content-Length framing: the whole message is `total` bytes from the
     /// start of the buffer.
     ContentLength { total: usize },
-    /// Chunked, close-delimited, or headers not yet complete.
+    /// Chunked framing: the body starts at `body_start` in the buffer.
+    Chunked { body_start: usize },
+    /// Close-delimited, or headers not yet complete.
     Unknown,
 }
 
@@ -1438,7 +1599,9 @@ fn http1_partial_framing(buf: &[u8]) -> PartialFraming {
     };
     let headers = &rest[..pos];
     if http1_header_is_chunked(headers) {
-        return PartialFraming::Unknown;
+        return PartialFraming::Chunked {
+            body_start: lead + pos + 4,
+        };
     }
     match http1_content_length(headers) {
         Http1ContentLength::Valid(length) => lead
@@ -1524,6 +1687,27 @@ fn parse_closed_chunked_response(buf: &[u8]) -> Option<Box<HTTPMessage>> {
     (consumed == terminated.len()).then_some(message)
 }
 
+/// Recover a Content-Length response whose connection closed before its body
+/// was complete. Only a response with a whole head qualifies: its status and
+/// headers were observed, and the body is reported as the bytes seen so far.
+fn closed_content_length_response(buf: &[u8]) -> Option<Box<HTTPMessage>> {
+    let lead = buf
+        .iter()
+        .take_while(|byte| **byte == b'\r' || **byte == b'\n')
+        .count();
+    if !buf[lead..].starts_with(b"HTTP/") {
+        return None;
+    }
+    let PartialFraming::ContentLength { total } = http1_partial_framing(buf) else {
+        return None;
+    };
+    if buf.len() >= total {
+        return None;
+    }
+    let (message, _) = truncated_http1_message(buf)?;
+    Some(Box::new(message))
+}
+
 fn decode_chunked_body(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut decoded = Vec::new();
     let mut offset = 0usize;
@@ -1566,6 +1750,93 @@ fn looks_like_http1_start(bytes: &[u8]) -> bool {
             "GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH"
         )
         && parts[2].starts_with("HTTP/1.")
+}
+
+/// Longest chunk-size or trailer line accepted while following the framing
+/// of a body that is not kept.
+const MAX_CHUNKED_SKIP_LINE_BYTES: usize = 64 * 1024;
+
+/// Follows the chunked framing of a message across TLS records without
+/// keeping its body, so the stream stays aligned for the next message.
+#[derive(Default)]
+struct ChunkedSkip {
+    /// The chunk-size or trailer line read so far.
+    line: Vec<u8>,
+    /// Chunk data bytes still to discard.
+    data: usize,
+    /// The chunk data has been discarded; its CRLF comes next.
+    after_data: bool,
+    /// The zero chunk has been seen; trailer lines up to an empty one follow.
+    in_trailers: bool,
+}
+
+enum ChunkedSkipStep {
+    /// The message ends after this many bytes of the input.
+    Done(usize),
+    More,
+    Malformed,
+}
+
+impl ChunkedSkip {
+    fn feed(&mut self, bytes: &[u8]) -> ChunkedSkipStep {
+        let mut cursor = 0;
+        while cursor < bytes.len() {
+            if self.data > 0 {
+                let discarded = self.data.min(bytes.len() - cursor);
+                self.data -= discarded;
+                cursor += discarded;
+                continue;
+            }
+            let byte = bytes[cursor];
+            cursor += 1;
+            if byte != b'\n' {
+                if self.line.len() >= MAX_CHUNKED_SKIP_LINE_BYTES {
+                    return ChunkedSkipStep::Malformed;
+                }
+                self.line.push(byte);
+                continue;
+            }
+            let Some(line) = self.line.strip_suffix(b"\r") else {
+                return ChunkedSkipStep::Malformed;
+            };
+            if self.after_data {
+                if !line.is_empty() {
+                    return ChunkedSkipStep::Malformed;
+                }
+                self.after_data = false;
+            } else if self.in_trailers {
+                if line.is_empty() {
+                    return ChunkedSkipStep::Done(cursor);
+                }
+            } else {
+                match parse_chunk_size(line) {
+                    Some(0) => self.in_trailers = true,
+                    Some(size) => {
+                        self.data = size;
+                        self.after_data = true;
+                    }
+                    None => return ChunkedSkipStep::Malformed,
+                }
+            }
+            self.line.clear();
+        }
+        ChunkedSkipStep::More
+    }
+
+    /// Accounts for `lost` bytes that followed the bytes fed so far and were
+    /// never seen. That only keeps the framing aligned when they all fall
+    /// inside the current chunk's data; otherwise they may have held a
+    /// chunk-size line, and this returns false.
+    fn lose(&mut self, lost: usize) -> bool {
+        if lost == 0 {
+            return true;
+        }
+        if lost > self.data {
+            return false;
+        }
+        self.data -= lost;
+        true
+    }
 }
 
 enum ChunkedEnd {
@@ -1980,6 +2251,40 @@ impl HTTP2State {
                 .and_then(|v| v.as_str())
                 .unwrap_or(""),
         )?;
+        // A record cut inside the capture; only known lengths can realign.
+        let lost = connection
+            .exact
+            .then(|| {
+                let bytes_lost = original_event
+                    .data
+                    .get("bytes_lost")
+                    .and_then(serde_json::Value::as_u64);
+                let truncated = original_event.data["truncated"] == true
+                    || bytes_lost.is_some_and(|lost| lost > 0);
+                truncated.then_some(bytes_lost.map(|lost| lost as usize))
+            })
+            .flatten();
+        let mut bytes = bytes;
+        let skip = match direction {
+            HTTP2Direction::Request => &mut self.request_skip,
+            HTTP2Direction::Response => &mut self.response_skip,
+        };
+        if *skip > 0 {
+            let discarded = (*skip).min(bytes.len());
+            *skip -= discarded;
+            bytes = &bytes[discarded..];
+            if *skip > 0 {
+                match lost {
+                    None => {}
+                    Some(Some(lost)) if lost <= *skip => *skip -= lost,
+                    Some(_) => {
+                        *skip = 0;
+                        self.loss_unrecoverable = true;
+                    }
+                }
+                return Some(Vec::new());
+            }
+        }
         let remainder_len = match direction {
             HTTP2Direction::Request => self.request_remainder.len(),
             HTTP2Direction::Response => self.response_remainder.len(),
@@ -2008,7 +2313,33 @@ impl HTTP2State {
         };
         buffered.extend_from_slice(bytes);
         let (frames, consumed) = parse_http2_frame_prefix(&buffered)?;
-        let remainder = buffered[consumed..].to_vec();
+        let mut remainder = buffered[consumed..].to_vec();
+        // The lost bytes followed the kept ones. They can be skipped only
+        // when they all fall inside the payload of the DATA frame the kept
+        // bytes end in: no frame header and no HPACK block is among them.
+        let mut cut_stream = None;
+        let mut cut_len = 0;
+        if let Some(lost) = lost.filter(|lost| *lost != Some(0)) {
+            match lost.and_then(|lost| data_frame_loss(&remainder, lost)) {
+                Some((stream_id, ends_stream, rest)) => {
+                    match direction {
+                        HTTP2Direction::Request => self.request_skip = rest,
+                        HTTP2Direction::Response => self.response_skip = rest,
+                    }
+                    cut_len = remainder.len();
+                    remainder.clear();
+                    cut_stream = Some((stream_id, ends_stream));
+                }
+                None => {
+                    match direction {
+                        HTTP2Direction::Request => self.request_remainder.clear(),
+                        HTTP2Direction::Response => self.response_remainder.clear(),
+                    }
+                    self.loss_unrecoverable = true;
+                    return Some(Vec::new());
+                }
+            }
+        }
         match direction {
             HTTP2Direction::Request => self.request_remainder = remainder,
             HTTP2Direction::Response => self.response_remainder = remainder,
@@ -2043,6 +2374,18 @@ impl HTTP2State {
                     "protocol_error",
                     "missing_continuation",
                 ));
+                break;
+            }
+            if frame.stream_id != 0 && self.lost_streams.contains(&(direction, key)) {
+                let metadata = match direction {
+                    HTTP2Direction::Request => &mut self.request_metadata,
+                    HTTP2Direction::Response => &mut self.response_metadata,
+                };
+                metadata.consume(9 + frame.payload.len(), &mut MessageMetadata::default());
+                if self.consume_lost_stream_frame(direction, &frame) {
+                    continue;
+                }
+                self.loss_unrecoverable = true;
                 break;
             }
             if frame.stream_id != 0
@@ -2126,7 +2469,7 @@ impl HTTP2State {
                             }
                         }
                         HTTP2Direction::Response => {
-                            if connection.exact && is_uncompressed_sse(&state.response_headers) {
+                            if connection.exact && is_streamed_sse(&state.response_headers) {
                                 if !state.response_emitted {
                                     let ended = frame.flags & 0x1 != 0;
                                     let mut output = create_http2_response_event(
@@ -2201,7 +2544,7 @@ impl HTTP2State {
                             if frame.flags & 0x1 == 0
                                 && direction == HTTP2Direction::Response
                                 && connection.exact
-                                && is_uncompressed_sse(&state.response_headers)
+                                && is_streamed_sse(&state.response_headers)
                                 && !state.response_emitted
                             {
                                 let mut output = create_http2_response_event(
@@ -2317,7 +2660,7 @@ impl HTTP2State {
                             if !pending.end_stream
                                 && pending.direction == HTTP2Direction::Response
                                 && connection.exact
-                                && is_uncompressed_sse(&state.response_headers)
+                                && is_streamed_sse(&state.response_headers)
                                 && !state.response_emitted
                             {
                                 let mut output = create_http2_response_event(
@@ -2447,11 +2790,83 @@ impl HTTP2State {
             }
         }
 
+        if let Some((stream_id, ends_stream)) = cut_stream {
+            let metadata = match direction {
+                HTTP2Direction::Request => &mut self.request_metadata,
+                HTTP2Direction::Response => &mut self.response_metadata,
+            };
+            metadata.consume(cut_len, &mut MessageMetadata::default());
+            if self.lost_streams.contains(&(direction, stream_id)) {
+                // A second cut on a stream already ended as lost: its
+                // terminal record and lost entries already exist.
+                if ends_stream {
+                    self.lost_streams.remove(&(direction, stream_id));
+                }
+                return Some(events);
+            }
+            // The exchange on this stream ends here as lost; the rest of its
+            // frames are consumed without being emitted.
+            let stream = self.streams.remove(&stream_id);
+            self.pending_headers
+                .retain(|(_, pending_stream_id), _| *pending_stream_id != stream_id);
+            if !ends_stream {
+                self.lost_streams.insert((direction, stream_id));
+            }
+            let other_done = match direction {
+                // A response follows the request, so it is still to come.
+                HTTP2Direction::Request => false,
+                HTTP2Direction::Response => stream.is_some_and(|state| state.request_emitted),
+            };
+            let other = match direction {
+                HTTP2Direction::Request => HTTP2Direction::Response,
+                HTTP2Direction::Response => HTTP2Direction::Request,
+            };
+            if !other_done {
+                self.lost_streams.insert((other, stream_id));
+            }
+            events.push(http2_terminal_event(
+                original_event,
+                connection,
+                stream_id,
+                "capture_loss",
+            ));
+            if self.lost_streams.len() > MAX_HTTP2_STREAMS {
+                self.loss_unrecoverable = true;
+            }
+        }
+
         Some(if events.is_empty() {
             Vec::new()
         } else {
             events
         })
+    }
+
+    /// Consumes a frame of a stream direction cut by capture loss. A header
+    /// block is still decoded, since HPACK state is shared by the connection.
+    /// Returns false when the frame cannot be consumed safely.
+    fn consume_lost_stream_frame(&mut self, direction: HTTP2Direction, frame: &HTTP2Frame) -> bool {
+        let key = (direction, frame.stream_id);
+        match frame.frame_type {
+            0x0 => {}
+            0x1 if frame.flags & 0x4 != 0 => {
+                // A failed decode resets the decoder, as for any stream.
+                let _ =
+                    self.decode_headers(direction, headers_payload(frame.flags, &frame.payload));
+            }
+            // A header block continued in CONTINUATION frames.
+            0x1 | 0x9 => return false,
+            0x3 => {
+                self.lost_streams
+                    .retain(|(_, stream_id)| *stream_id != frame.stream_id);
+                return true;
+            }
+            _ => return true,
+        }
+        if frame.flags & 0x1 != 0 {
+            self.lost_streams.remove(&key);
+        }
+        true
     }
 
     fn decode_headers(
@@ -2553,6 +2968,22 @@ fn parse_http2_frame_prefix(mut bytes: &[u8]) -> Option<(Vec<HTTP2Frame>, usize)
     let consumed = prefix_len + offset;
     debug_assert!(consumed <= original_len);
     Some((frames, consumed))
+}
+
+/// For the partial frame left after the kept bytes of a cut record: when it
+/// is a DATA frame whose payload has room for all `lost` bytes, returns its
+/// stream, whether it ends the stream, and how many of its bytes are still
+/// to come after the lost ones.
+fn data_frame_loss(partial: &[u8], lost: usize) -> Option<(u32, bool, usize)> {
+    let header = partial.get(..9)?;
+    let length = ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+    let stream_id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+    if header[3] != 0x0 || stream_id == 0 {
+        return None;
+    }
+    let missing = length.checked_sub(partial.len() - 9)?;
+    let rest = missing.checked_sub(lost)?;
+    Some((stream_id, header[4] & 0x1 != 0, rest))
 }
 
 #[cfg(test)]
@@ -2722,7 +3153,7 @@ fn create_http2_response_event(
         body_captured_bytes: None,
     }
     .to_event(original_event);
-    if connection.exact && is_uncompressed_sse(&state.response_headers) {
+    if connection.exact && is_streamed_sse(&state.response_headers) {
         set_response_chunk(&mut output, &state.response_body, true, include_raw_data);
     }
     output
@@ -3278,6 +3709,190 @@ sec-websocket-extensions: permessage-deflate\r\n\r\n"
             assert_eq!(events[0].data["correlation_method"], "h2_stream");
             assert_eq!(events[0].data["confidence"], 1.0);
         }
+    }
+
+    /// Requests on streams 1, 3 and 5 and the response bytes for streams 1
+    /// and 3, with stream 1's reply in a 50,000-byte DATA frame without
+    /// END_STREAM, followed by a final empty DATA frame that ends it.
+    fn http2_loss_exchange() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut request_encoder = HpackEncoder::new();
+        let mut response_encoder = HpackEncoder::new();
+        let mut request = |stream_id: u32| {
+            let mut bytes = frame(
+                0x1,
+                0x4,
+                stream_id,
+                &request_encoder.encode([
+                    (&b":method"[..], &b"POST"[..]),
+                    (&b":authority"[..], &b"api.openai.com"[..]),
+                    (&b":path"[..], &b"/v1/chat/completions"[..]),
+                ]),
+            );
+            bytes.extend(frame(0x0, 0x1, stream_id, br#"{"model":"m"}"#));
+            bytes
+        };
+        let mut requests = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        requests.extend(request(1));
+        requests.extend(request(3));
+        let late_request = request(5);
+        let mut response_headers = |stream_id: u32| {
+            frame(
+                0x1,
+                0x4,
+                stream_id,
+                &response_encoder.encode([
+                    (&b":status"[..], &b"200"[..]),
+                    (&b"content-type"[..], &b"application/json"[..]),
+                ]),
+            )
+        };
+        let mut responses = response_headers(1);
+        responses.extend(response_headers(3));
+        // Payload bytes that look like frame headers must not be read as any.
+        let mut big = Vec::new();
+        while big.len() < 50_000 {
+            big.extend(frame(0x1, 0x5, 7, b"x"));
+        }
+        big.truncate(50_000);
+        responses.extend(frame(0x0, 0x0, 1, &big));
+        let mut tail = frame(0x0, 0x1, 1, b"");
+        tail.extend(frame(0x0, 0x1, 3, br#"{"id":"three"}"#));
+        tail.extend(response_headers(5));
+        tail.extend(frame(0x0, 0x1, 5, br#"{"id":"five"}"#));
+        (requests, late_request, responses, tail)
+    }
+
+    #[tokio::test]
+    async fn http2_loss_inside_data_payload_ends_only_that_stream() {
+        let (requests, late_request, responses, tail) = http2_loss_exchange();
+        // The first response record keeps 1,000 bytes of stream 1's DATA
+        // payload and loses 30,000; the next record carries the remaining
+        // 19,000 payload bytes and then the later frames.
+        let data_start = responses.len() - 50_000;
+        let kept = data_start + 1_000;
+        let mut next = responses[kept + 30_000..].to_vec();
+        next.extend(&tail);
+        let output = run_parser(vec![
+            ssl_event_on(1, 7, "0xh2", "WRITE/SEND", requests),
+            cut_record(
+                ssl_event_on(2, 8, "0xh2", "READ/RECV", responses[..kept].to_vec()),
+                30_000,
+            ),
+            ssl_event_on(3, 8, "0xh2", "READ/RECV", next[..10_000].to_vec()),
+            ssl_event_on(4, 8, "0xh2", "READ/RECV", next[10_000..].to_vec()),
+            ssl_event_on(5, 7, "0xh2", "WRITE/SEND", late_request),
+        ])
+        .await;
+        let terminals: Vec<_> = output
+            .iter()
+            .filter(|event| event.source == "http_correlation")
+            .collect();
+        assert_eq!(terminals.len(), 1, "{output:#?}");
+        assert_eq!(terminals[0].data["stream_id"], 1);
+        assert_eq!(terminals[0].data["completion_reason"], "capture_loss");
+        // Stream 3 and stream 5, whose headers are HPACK-indexed against the
+        // earlier blocks, still pair.
+        for stream_id in [3, 5] {
+            let events: Vec<_> = parsed_http(&output)
+                .into_iter()
+                .filter(|event| event.data["stream_id"] == stream_id)
+                .collect();
+            assert_eq!(events.len(), 2, "stream {stream_id}: {output:#?}");
+            assert_eq!(
+                events[0].data["http_exchange_id"],
+                events[1].data["http_exchange_id"]
+            );
+        }
+        assert!(
+            parsed_http(&output)
+                .iter()
+                .all(|event| !(event.data["stream_id"] == 1
+                    && event.data["message_type"] == "response")),
+            "{output:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http2_second_loss_on_a_lost_stream_adds_no_terminal() {
+        let (requests, late_request, responses, tail) = http2_loss_exchange();
+        let kept = responses.len() - 50_000 + 1_000;
+        // The rest of stream 1's frame, then a second DATA frame on stream 1
+        // that is cut too, then the tail (whose empty DATA ends stream 1).
+        let mut next = responses[kept + 30_000..].to_vec();
+        let second = frame(0x0, 0x0, 1, &[b'y'; 5_000]);
+        next.extend(&second[..2_009]);
+        let mut rest = second[2_009 + 1_000..].to_vec();
+        rest.extend(&tail);
+        let output = run_parser(vec![
+            ssl_event_on(1, 7, "0xh2", "WRITE/SEND", requests),
+            cut_record(
+                ssl_event_on(2, 8, "0xh2", "READ/RECV", responses[..kept].to_vec()),
+                30_000,
+            ),
+            cut_record(ssl_event_on(3, 8, "0xh2", "READ/RECV", next), 1_000),
+            ssl_event_on(4, 8, "0xh2", "READ/RECV", rest),
+            ssl_event_on(5, 7, "0xh2", "WRITE/SEND", late_request),
+        ])
+        .await;
+        let terminals: Vec<_> = output
+            .iter()
+            .filter(|event| event.source == "http_correlation")
+            .collect();
+        assert_eq!(terminals.len(), 1, "{output:#?}");
+        assert_eq!(terminals[0].data["stream_id"], 1);
+        for stream_id in [3, 5] {
+            let paired = parsed_http(&output)
+                .into_iter()
+                .filter(|event| event.data["stream_id"] == stream_id)
+                .count();
+            assert_eq!(paired, 2, "stream {stream_id}: {output:#?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http2_loss_past_the_data_frame_stops_matching() {
+        let (requests, _, responses, tail) = http2_loss_exchange();
+        let kept = responses.len() - 50_000 + 1_000;
+        let output = run_parser(vec![
+            ssl_event_on(1, 7, "0xh2", "WRITE/SEND", requests),
+            // More was lost than the DATA frame had left: the next frame
+            // header was among the lost bytes.
+            cut_record(
+                ssl_event_on(2, 8, "0xh2", "READ/RECV", responses[..kept].to_vec()),
+                49_500,
+            ),
+            ssl_event_on(3, 8, "0xh2", "READ/RECV", tail),
+        ])
+        .await;
+        assert!(
+            parsed_http(&output)
+                .iter()
+                .all(|event| event.data["message_type"] != "response"),
+            "{output:#?}"
+        );
+        assert!(output.iter().any(|event| {
+            event.source == "http_correlation"
+                && event.data["stream_id"] == 3
+                && event.data["completion_reason"] == "capture_loss"
+        }));
+    }
+
+    #[test]
+    fn data_frame_loss_requires_the_loss_inside_one_data_payload() {
+        let data = frame(0x0, 0x1, 1, &[b'a'; 100]);
+        assert_eq!(data_frame_loss(&data[..20], 50), Some((1, true, 39)));
+        assert_eq!(data_frame_loss(&data[..20], 89), Some((1, true, 0)));
+        assert_eq!(data_frame_loss(&data[..20], 90), None);
+        // A partial frame header, a HEADERS frame, or stream 0.
+        assert_eq!(data_frame_loss(&data[..5], 1), None);
+        assert_eq!(
+            data_frame_loss(&frame(0x1, 0x4, 1, &[0; 10])[..12], 1),
+            None
+        );
+        assert_eq!(
+            data_frame_loss(&frame(0x0, 0x0, 0, &[0; 10])[..12], 1),
+            None
+        );
     }
 
     #[tokio::test]
@@ -4143,6 +4758,81 @@ sec-websocket-extensions: permessage-deflate\r\n\r\n"
         }));
     }
 
+    async fn closed_content_length_events(response: &[u8]) -> Vec<Event> {
+        let request =
+            b"GET /zen HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\n\r\n".to_vec();
+        let input: EventStream = Box::pin(stream::iter(vec![
+            ssl_event_on(1, 7, "0xlenclose", "WRITE/SEND", request),
+            ssl_event_on(2, 8, "0xlenclose", "READ/RECV", response.to_vec()),
+            ssl_close_on(3, 9, "0xlenclose"),
+        ]));
+        let mut parser = HTTPParser::new().disable_raw_data();
+        parser.process(input).await.unwrap().collect().await
+    }
+
+    fn assert_closed_content_length_response(events: &[Event], body: &str) {
+        let request = events
+            .iter()
+            .find(|event| event.data["message_type"] == "request")
+            .unwrap();
+        let responses: Vec<_> = events
+            .iter()
+            .filter(|event| event.data["message_type"] == "response")
+            .collect();
+        assert_eq!(responses.len(), 1);
+        let response = responses[0];
+        assert_eq!(response.data["http_exchange_id"], request.data["http_exchange_id"]);
+        assert_eq!(response.data["status_code"], 403);
+        assert_eq!(response.data["body"].as_str().unwrap_or(""), body);
+        assert_eq!(response.data["completion_reason"], "closed");
+        assert_eq!(response.data["end_stream"], false);
+        assert_eq!(response.data["body_truncated"], true);
+        assert_eq!(response.data["body_truncation_reason"], "closed_before_content_length");
+        assert_eq!(response.data["body_captured_bytes"], body.len());
+        assert!(response.data["raw_data"].is_null());
+        // The exchange is answered: no unanswered terminal record and no
+        // uncorrelated partial evidence is left for it.
+        assert!(!events.iter().any(|event| {
+            event.source == "http_correlation"
+                && event.data["http_exchange_id"] == request.data["http_exchange_id"]
+                && event.data["message_type"] != "request"
+        }));
+        assert!(!events
+            .iter()
+            .any(|event| event.data["completion_reason"] == "partial"));
+    }
+
+    #[tokio::test]
+    async fn http1_close_after_content_length_head_keeps_correlated_status() {
+        let head = b"HTTP/1.1 403 rate limit exceeded\r\nContent-Type: application/json\r\n\
+    Content-Length: 280\r\n\r\n";
+        let events = closed_content_length_events(head).await;
+        assert_closed_content_length_response(&events, "");
+    }
+
+    #[tokio::test]
+    async fn http1_close_inside_content_length_body_keeps_captured_prefix() {
+        let response = b"HTTP/1.1 403 rate limit exceeded\r\nContent-Type: application/json\r\n\
+    Content-Length: 280\r\n\r\n{\"message\":\"API rate";
+        let events = closed_content_length_events(response).await;
+        assert_closed_content_length_response(&events, "{\"message\":\"API rate");
+    }
+
+    #[tokio::test]
+    async fn http1_close_inside_content_length_head_stays_partial() {
+        let events =
+            closed_content_length_events(b"HTTP/1.1 403 rate limit exceeded\r\nContent-Len").await;
+        assert!(!events.iter().any(|event| event.data["message_type"] == "response"));
+        assert!(events
+            .iter()
+            .any(|event| event.data["completion_reason"] == "partial"));
+        assert!(events.iter().any(|event| {
+            event.source == "http_correlation"
+                && event.data["completion_reason"] == "closed"
+                && event.data["http_exchange_id"].is_string()
+        }));
+    }
+
     #[tokio::test]
     async fn http1_split_chunked_completes_incrementally_with_pipelined_next() {
         let chunked_body = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
@@ -4703,6 +5393,233 @@ Content-Length: {}\r\n\r\n{body}",
             .unwrap()
             .collect()
             .await
+    }
+
+    #[tokio::test]
+    async fn chunked_response_over_the_cap_is_skipped_by_its_framing() {
+        // A non-streaming JSON reply over the 1 MiB cap uses chunked framing.
+        // Nothing is lost, so the connection must stay aligned: the rest of
+        // the body is followed chunk by chunk, including a record that starts
+        // with bytes that look like a response, and the next exchange on the
+        // same connection pairs normally.
+        let request = |path: &str| {
+            format!("POST {path} HTTP/1.1\r\nHost: api.test\r\nContent-Length: 2\r\n\r\n{{}}")
+                .into_bytes()
+        };
+        let header = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let chunk = vec![b'a'; 700_000];
+        let mut first = header.to_vec();
+        first.extend(format!("{:x}\r\n", chunk.len()).into_bytes());
+        first.extend(&chunk);
+        first.extend(b"\r\n");
+        first.extend(format!("{:x}\r\n", chunk.len()).into_bytes());
+        first.extend(&chunk[..400_000]);
+        // Passes the cap: the rest of the second chunk and the start of a
+        // size line, the end of that size line, a record that starts with
+        // chunk data looking like a response, then the zero chunk and a
+        // trailer split across two records.
+        let decoy = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno";
+        let size = format!("{:x}", decoy.len());
+        let mut rest = chunk[400_000..].to_vec();
+        rest.extend(b"\r\n");
+        rest.extend(&size.as_bytes()[..1]);
+        let mut size_tail = size.as_bytes()[1..].to_vec();
+        size_tail.extend(b"\r\n");
+        let mut data = decoy.to_vec();
+        data.extend(b"\r\n0\r\nx-check");
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let input = vec![
+            ssl_event(1, "WRITE/SEND", request("/v1/big")),
+            ssl_event(2, "READ/RECV", first),
+            ssl_event(3, "READ/RECV", rest),
+            ssl_event(4, "READ/RECV", size_tail),
+            ssl_event(5, "READ/RECV", data),
+            ssl_event(6, "READ/RECV", b"sum: ok\r\n\r\n".to_vec()),
+            ssl_event(7, "WRITE/SEND", request("/v1/next")),
+            ssl_event(8, "READ/RECV", ok),
+        ];
+        let output = run_parser(input).await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 4, "{output:#?}");
+        assert_eq!(parsed[1].data["message_type"], "response");
+        assert_eq!(parsed[1].data["body_truncated"], true);
+        assert_eq!(parsed[1].data["body_truncation_reason"], "body_limit");
+        assert_eq!(
+            parsed[0].data["http_exchange_id"],
+            parsed[1].data["http_exchange_id"]
+        );
+        assert_eq!(parsed[2].data["path"], "/v1/next");
+        assert_eq!(parsed[3].data["body"], "ok");
+        assert_eq!(
+            parsed[2].data["http_exchange_id"],
+            parsed[3].data["http_exchange_id"]
+        );
+        assert_eq!(
+            parsed[2].data["connection_id"],
+            parsed[0].data["connection_id"]
+        );
+        assert!(
+            output
+                .iter()
+                .all(|event| event.source != "http_correlation"),
+            "the connection must keep matching: {output:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_response_realigns_after_loss_inside_chunk_data() {
+        // The first record of a chunked reply was cut inside the capture, and
+        // the lost bytes all fall inside the first chunk's data. The rest of
+        // that chunk (which looks like a response) and the zero chunk are
+        // followed by their framing, and the next exchange still pairs.
+        let request = |path: &str| {
+            format!("POST {path} HTTP/1.1\r\nHost: api.test\r\nContent-Length: 2\r\n\r\n{{}}")
+                .into_bytes()
+        };
+        let chunk_len = 300_000;
+        let mut first = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        first.extend(format!("{chunk_len:x}\r\n").into_bytes());
+        first.extend(vec![b'a'; 2000]);
+        let lost = 100_000;
+        let mut rest = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nno".to_vec();
+        rest.resize(chunk_len - 2000 - lost, b'b');
+        rest.extend(b"\r\n0\r\n\r\n");
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let output = run_parser(vec![
+            ssl_event(1, "WRITE/SEND", request("/v1/big")),
+            cut_record(ssl_event(2, "READ/RECV", first), lost),
+            ssl_event(3, "READ/RECV", rest),
+            ssl_event(4, "WRITE/SEND", request("/v1/next")),
+            ssl_event(5, "READ/RECV", ok),
+        ])
+        .await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 4, "{output:#?}");
+        assert_eq!(parsed[1].data["body_truncated"], true);
+        assert_eq!(
+            parsed[1].data["body_truncation_reason"],
+            "capture_truncated"
+        );
+        assert_eq!(parsed[2].data["path"], "/v1/next");
+        assert_eq!(parsed[3].data["body"], "ok");
+        assert_eq!(
+            parsed[2].data["http_exchange_id"],
+            parsed[3].data["http_exchange_id"]
+        );
+        assert!(
+            output
+                .iter()
+                .all(|event| event.source != "http_correlation"),
+            "the connection must keep matching: {output:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_skip_survives_a_later_loss_inside_chunk_data() {
+        // A reply over the cap is being followed by its framing when a later
+        // record is cut inside chunk data.
+        let header = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let chunk_len = 1_500_000;
+        let mut first = header.to_vec();
+        first.extend(format!("{chunk_len:x}\r\n").into_bytes());
+        first.extend(vec![b'a'; 1_100_000]);
+        let lost = 300_000;
+        let cut = cut_record(ssl_event(3, "READ/RECV", vec![b'b'; 50_000]), lost);
+        let mut tail = vec![b'c'; chunk_len - 1_100_000 - 50_000 - lost];
+        tail.extend(b"\r\n0\r\n\r\n");
+        let output = run_parser(vec![
+            ssl_event(
+                1,
+                "WRITE/SEND",
+                b"GET /big HTTP/1.1\r\nHost: api.test\r\n\r\n".to_vec(),
+            ),
+            ssl_event(2, "READ/RECV", first),
+            cut,
+            ssl_event(4, "READ/RECV", tail),
+            ssl_event(
+                5,
+                "WRITE/SEND",
+                b"GET /next HTTP/1.1\r\nHost: api.test\r\n\r\n".to_vec(),
+            ),
+            ssl_event(
+                6,
+                "READ/RECV",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            ),
+        ])
+        .await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 4, "{output:#?}");
+        assert_eq!(parsed[1].data["body_truncation_reason"], "body_limit");
+        assert_eq!(parsed[3].data["body"], "ok");
+        assert_eq!(
+            parsed[2].data["http_exchange_id"],
+            parsed[3].data["http_exchange_id"]
+        );
+        assert!(
+            output
+                .iter()
+                .all(|event| event.source != "http_correlation")
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_loss_that_may_cover_framing_stops_matching() {
+        // More bytes were lost than the current chunk had left, so a
+        // chunk-size line may be among them.
+        let mut first = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        first.extend(b"10\r\n0123");
+        let output = run_parser(vec![
+            ssl_event(
+                1,
+                "WRITE/SEND",
+                b"GET /a HTTP/1.1\r\nHost: api.test\r\n\r\n".to_vec(),
+            ),
+            cut_record(ssl_event(2, "READ/RECV", first), 20),
+            ssl_event(
+                3,
+                "WRITE/SEND",
+                b"GET /next HTTP/1.1\r\nHost: api.test\r\n\r\n".to_vec(),
+            ),
+        ])
+        .await;
+        // The connection stops matching, so `/next` is not parsed.
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 2, "{output:#?}");
+        assert_eq!(parsed[1].data["body_truncated"], true);
+    }
+
+    #[test]
+    fn chunked_skip_loses_only_inside_chunk_data() {
+        let mut state = ChunkedSkip::default();
+        assert!(matches!(state.feed(b"a\r\n01"), ChunkedSkipStep::More));
+        assert!(state.lose(0));
+        assert!(!state.lose(9));
+        assert!(state.lose(8));
+        assert!(matches!(
+            state.feed(b"\r\n0\r\n\r\n"),
+            ChunkedSkipStep::Done(7)
+        ));
+        // At a chunk-size line nothing can be lost safely.
+        let mut state = ChunkedSkip::default();
+        assert!(matches!(state.feed(b"2\r\nab\r\n"), ChunkedSkipStep::More));
+        assert!(!state.lose(1));
+    }
+
+    #[test]
+    fn chunked_skip_rejects_broken_framing() {
+        let mut state = ChunkedSkip::default();
+        assert!(matches!(
+            state.feed(b"3\r\nabcXY\r\n"),
+            ChunkedSkipStep::Malformed
+        ));
+        let mut state = ChunkedSkip::default();
+        assert!(matches!(state.feed(b"zz\r\n"), ChunkedSkipStep::Malformed));
+        let mut state = ChunkedSkip::default();
+        assert!(matches!(
+            state.feed(b"3;ext=1\r\nabc\r\n0\r\n\r\nGET"),
+            ChunkedSkipStep::Done(19)
+        ));
     }
 
     #[tokio::test]
