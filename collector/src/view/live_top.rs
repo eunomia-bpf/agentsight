@@ -1310,6 +1310,7 @@ mod tests {
             argv: Vec::new(),
             cwd: None,
             exit_code: None,
+            exit_signal: None,
             status: None,
             view_source: "view".to_string(),
             confidence: None,
