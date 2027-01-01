@@ -175,6 +175,7 @@ struct HTTP2State {
     /// Set when a truncated record could not be realigned to a frame
     /// boundary; the caller then stops matching the connection.
     loss_unrecoverable: bool,
+    confirmed: bool,
 }
 
 #[derive(Default)]
@@ -205,6 +206,7 @@ impl Default for HTTP2State {
             response_skip: 0,
             lost_streams: HashSet::new(),
             loss_unrecoverable: false,
+            confirmed: false,
         }
     }
 }
@@ -759,12 +761,30 @@ impl HTTPParser {
             return terminal_events;
         }
 
-        let h1_active = self
+        let mut h2_active = self.http2.contains_key(&connection.id);
+        if h2_active
+            && self
+                .http2
+                .get(&connection.id)
+                .is_some_and(|state| state.should_fallback_to_http1(&event, &data_bytes))
+            && let Some(tentative) = self.http2.remove(&connection.id)
+        {
+            let h1 = self.http1.entry(connection.id.clone()).or_default();
+            h1.request_buffer.extend_from_slice(&tentative.request_remainder);
+            h1.request_metadata
+                .fragments
+                .extend(tentative.request_metadata.fragments);
+            h2_active = false;
+        }
+
+        let h1_blocks_h2 = self
             .http1
             .get(&connection.id)
-            .is_some_and(|state| connection.exact || state.has_in_flight());
-        let h2_active = self.http2.contains_key(&connection.id);
-        if h2_active || (!h1_active && looks_like_http2_bytes(&data_bytes)) {
+            .is_some_and(|state| connection.exact || state.has_valid_http1_in_flight());
+        if h2_active || (!h1_blocks_h2 && looks_like_http2_bytes(&data_bytes)) {
+            if !h2_active && !connection.exact {
+                self.http1.remove(&connection.id);
+            }
             let state = self.http2.entry(connection.id.clone()).or_default();
             if let Some(events) =
                 state.handle_event(&connection, &event, &data_bytes, self.include_raw_data)
@@ -881,9 +901,9 @@ const TRUNCATION_CLOSED_CHUNKED: &str = "closed_before_last_chunk";
 const TRUNCATION_CLOSED_CONTENT_LENGTH: &str = "closed_before_content_length";
 
 impl HTTP1ConnectionState {
-    fn has_in_flight(&self) -> bool {
-        !self.request_buffer.is_empty()
-            || !self.response_buffer.is_empty()
+    fn has_valid_http1_in_flight(&self) -> bool {
+        looks_like_http1_start(&self.request_buffer)
+            || looks_like_http1_start(&self.response_buffer)
             || self.request_skip > 0
             || self.response_skip > 0
             || self.request_chunked_skip.is_some()
@@ -2284,6 +2304,35 @@ fn create_websocket_request_event(
 }
 
 impl HTTP2State {
+    fn should_fallback_to_http1(&self, event: &Event, bytes: &[u8]) -> bool {
+        if self.confirmed
+            || !self.streams.is_empty()
+            || !self.pending_headers.is_empty()
+            || !self.response_remainder.is_empty()
+            || self.request_remainder.is_empty()
+            || self.request_remainder.len() >= HTTP2_CLIENT_PREFACE.len()
+            || !HTTP2_CLIENT_PREFACE.starts_with(&self.request_remainder)
+        {
+            return false;
+        }
+        let direction = direction_from_function(
+            event
+                .data
+                .get("function")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
+        if direction != Some(HTTP2Direction::Request) {
+            return false;
+        }
+        let mut combined = Vec::with_capacity(self.request_remainder.len() + bytes.len());
+        combined.extend_from_slice(&self.request_remainder);
+        combined.extend_from_slice(bytes);
+        !(combined.starts_with(HTTP2_CLIENT_PREFACE)
+            || (combined.len() < HTTP2_CLIENT_PREFACE.len()
+                && HTTP2_CLIENT_PREFACE.starts_with(&combined)))
+    }
+
     fn handle_event(
         &mut self,
         connection: &ConnectionIdentity,
@@ -2403,6 +2452,9 @@ impl HTTP2State {
             HTTP2Direction::Response => &mut self.response_metadata,
         };
         metadata.push(bytes.len(), original_event);
+        if consumed > 0 {
+            self.confirmed = true;
+        }
         let prefix_len = consumed
             - frames
                 .iter()
@@ -5961,5 +6013,45 @@ Content-Length: {}\r\n\r\n{body}",
         assert_eq!(parsed[0].data["body_truncated"], true);
         assert_eq!(parsed[0].data["capture_truncated"], true);
         assert_eq!(parsed[0].data["capture_bytes_lost"], 96);
+    }
+
+    #[tokio::test]
+    async fn initial_single_byte_p_followed_by_http1_post_falls_back_to_http1() {
+        let output = run_parser(vec![
+            ssl_event(1, "WRITE/SEND", b"P".to_vec()),
+            ssl_event(
+                2,
+                "WRITE/SEND",
+                b"OST /v1/messages HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi".to_vec(),
+            ),
+        ])
+        .await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 1, "{output:#?}");
+        assert_eq!(parsed[0].data["protocol"], "HTTP/1.1");
+        assert_eq!(parsed[0].data["method"], "POST");
+        assert_eq!(parsed[0].data["path"], "/v1/messages");
+        assert_eq!(parsed[0].data["body"], "hi");
+    }
+
+    #[tokio::test]
+    async fn legacy_unframed_garbage_does_not_suppress_subsequent_http2_preface() {
+        let mut req_enc = HpackEncoder::new();
+        let mut h2_req = HTTP2_CLIENT_PREFACE.to_vec();
+        h2_req.extend(frame(
+            0x1,
+            0x5,
+            1,
+            &req_enc.encode([(&b":method"[..], &b"GET"[..]), (&b":path"[..], &b"/h2"[..])]),
+        ));
+        let output = run_parser(vec![
+            ssl_event_legacy(1, "WRITE/SEND", b"garbage-not-http".to_vec()),
+            ssl_event_legacy(2, "WRITE/SEND", h2_req),
+        ])
+        .await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 1, "{output:#?}");
+        assert_eq!(parsed[0].data["protocol"], "HTTP/2");
+        assert_eq!(parsed[0].data["path"], "/h2");
     }
 }

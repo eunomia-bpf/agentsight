@@ -87,27 +87,48 @@ impl FlateStreamDecoder {
     }
 
     fn feed(&mut self, bytes: &[u8], end: bool) -> std::io::Result<Vec<u8>> {
+        if self.finished {
+            if !bytes.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "trailing bytes after deflate stream",
+                ));
+            }
+            return Ok(Vec::new());
+        }
+
         let mut out = Vec::new();
         let mut scratch = [0u8; 4096];
         let mut pos = 0;
 
-        while pos < bytes.len() && !self.finished {
-            let before_in = self.inner.total_in();
-            let before_out = self.inner.total_out();
-            let status = self
-                .inner
-                .decompress(&bytes[pos..], &mut scratch, flate2::FlushDecompress::Sync)
-                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-            let consumed = (self.inner.total_in() - before_in) as usize;
-            let produced = (self.inner.total_out() - before_out) as usize;
-            pos += consumed;
-            out.extend_from_slice(&scratch[..produced]);
-            if status == flate2::Status::StreamEnd {
-                self.finished = true;
-                break;
-            }
-            if consumed == 0 && produced == 0 {
-                break;
+        if !bytes.is_empty() {
+            loop {
+                let before_in = self.inner.total_in();
+                let before_out = self.inner.total_out();
+                let status = self
+                    .inner
+                    .decompress(&bytes[pos..], &mut scratch, flate2::FlushDecompress::Sync)
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+                let consumed = (self.inner.total_in() - before_in) as usize;
+                let produced = (self.inner.total_out() - before_out) as usize;
+                pos += consumed;
+                out.extend_from_slice(&scratch[..produced]);
+                if status == flate2::Status::StreamEnd {
+                    self.finished = true;
+                    if pos < bytes.len() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "trailing bytes after deflate stream",
+                        ));
+                    }
+                    break;
+                }
+                if pos >= bytes.len() && produced < scratch.len() {
+                    break;
+                }
+                if consumed == 0 && produced == 0 {
+                    break;
+                }
             }
         }
 
@@ -815,5 +836,52 @@ mod tests {
                 "expected decompression_error for case {idx} ({enc})"
             );
         }
+
+        // Deflate must drain >4096 decoded bytes from a single non-terminal chunk
+        // without stranding output in the decompressor buffer.
+        let large_sse =
+            "data: {\"chunk\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n\n".repeat(120);
+        assert!(large_sse.len() > 4096);
+        let mut zlib_large =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib_large.write_all(large_sse.as_bytes()).unwrap();
+        let compressed_large = zlib_large.finish().unwrap();
+        let mut decompressor = HTTPDecompressor::new();
+        let stream: EventStream = Box::pin(futures::stream::iter(vec![make_chunk(
+            "large-partial",
+            "deflate",
+            1,
+            &compressed_large[..compressed_large.len() - 4],
+            false,
+        )]));
+        let out: Vec<Event> = decompressor.process(stream).await.unwrap().collect().await;
+        assert!(out[0].data.get("decompression_error").is_none());
+        assert!(
+            out[0].data["body"].as_str().unwrap().len() > 4096,
+            "expected >4096 bytes drained from single deflate chunk, got {}",
+            out[0].data["body"].as_str().unwrap().len()
+        );
+
+        // Trailing bytes after deflate StreamEnd (same chunk or follow-up chunk) must fail.
+        let mut with_trailing = zlib_bytes.clone();
+        with_trailing.extend_from_slice(b"junk");
+        let mut decompressor = HTTPDecompressor::new();
+        let stream: EventStream = Box::pin(futures::stream::iter(vec![make_chunk(
+            "trailing-same",
+            "deflate",
+            1,
+            &with_trailing,
+            true,
+        )]));
+        let out: Vec<Event> = decompressor.process(stream).await.unwrap().collect().await;
+        assert_eq!(out[0].data["decompression_error"], json!(true));
+
+        let mut decompressor = HTTPDecompressor::new();
+        let stream: EventStream = Box::pin(futures::stream::iter(vec![
+            make_chunk("trailing-next", "deflate", 1, &zlib_bytes, false),
+            make_chunk("trailing-next", "deflate", 2, b"junk", true),
+        ]));
+        let out: Vec<Event> = decompressor.process(stream).await.unwrap().collect().await;
+        assert_eq!(out[1].data["decompression_error"], json!(true));
     }
 }

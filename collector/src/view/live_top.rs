@@ -766,6 +766,7 @@ fn apply_live_capture(
         rows.push(capture_only_root_row(capture, root_pid));
     }
 
+    let row_roots: HashSet<u32> = rows.iter().filter_map(|row| row.pid).collect();
     let mut attributed = HashSet::new();
     for row in rows.iter_mut() {
         let Some(root_pid) = row.pid else {
@@ -776,7 +777,8 @@ fn apply_live_capture(
         } else {
             AuditCounters::default()
         };
-        let family = procfs::process_family(root_pid, children, &sample.procs);
+        let family =
+            procfs::process_family_excluding(root_pid, children, &sample.procs, &row_roots);
         for pid in family {
             if let Some(pid_counters) = by_pid.get(&pid) {
                 merge_audit_counters(&mut counters, pid_counters);

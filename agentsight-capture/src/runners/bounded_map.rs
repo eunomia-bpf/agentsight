@@ -109,12 +109,12 @@ impl<K: Eq + Hash + Clone, V> BoundedOrderMap<K, V> {
         let mut live_order = VecDeque::with_capacity(self.entries.len());
         let mut next = 0_u64;
         for (key, gen_id) in std::mem::take(&mut self.order) {
-            if let Some((cur_gen, _)) = self.entries.get_mut(&key)
-                && *cur_gen == gen_id
-            {
-                next += 1;
-                *cur_gen = next;
-                live_order.push_back((key, next));
+            if let Some((cur_gen, _)) = self.entries.get_mut(&key) {
+                if *cur_gen == gen_id {
+                    next += 1;
+                    *cur_gen = next;
+                    live_order.push_back((key, next));
+                }
             }
         }
         self.order = live_order;
