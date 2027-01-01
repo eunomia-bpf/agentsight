@@ -59,6 +59,10 @@ impl SqliteStore {
                 )?;
             }
         }
+        if !self.has_column("process_nodes", "exit_signal") {
+            self.conn
+                .execute("ALTER TABLE process_nodes ADD COLUMN exit_signal INTEGER", [])?;
+        }
         Ok(())
     }
 
@@ -274,8 +278,8 @@ impl SqliteStore {
         self.conn.execute(
             "INSERT INTO process_nodes (
                 id, pid, ppid, root_pid, start_timestamp_ms, end_timestamp_ms,
-                comm, command, argv_json, cwd, exit_code, status, view_source, confidence, sandbox_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                comm, command, argv_json, cwd, exit_code, exit_signal, status, view_source, confidence, sandbox_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(id) DO UPDATE SET
                 sandbox_id = COALESCE(excluded.sandbox_id, sandbox_id),
                 ppid = COALESCE(excluded.ppid, ppid),
@@ -298,6 +302,7 @@ impl SqliteStore {
                 END,
                 cwd = COALESCE(excluded.cwd, cwd),
                 exit_code = COALESCE(excluded.exit_code, exit_code),
+                exit_signal = COALESCE(excluded.exit_signal, exit_signal),
                 status = COALESCE(excluded.status, status),
                 confidence = MAX(COALESCE(confidence, 0), COALESCE(excluded.confidence, 0))",
             params![
@@ -312,6 +317,7 @@ impl SqliteStore {
                 serde_json::to_string(&process.argv)?,
                 process.cwd.as_deref(),
                 process.exit_code.map(|v| v as i64),
+                process.exit_signal.map(|v| v as i64),
                 process.status.as_deref(),
                 process.view_source,
                 process.confidence.unwrap_or(1.0),
@@ -566,7 +572,12 @@ impl SqliteStore {
             "'view', NULL"
         };
         let sandbox = self.optional_sandbox_column("process_nodes");
-        let extra_cols = format!(", {provenance}, {sandbox}");
+        let exit_signal_col = if self.has_column("process_nodes", "exit_signal") {
+            "exit_signal"
+        } else {
+            "NULL"
+        };
+        let extra_cols = format!(", {provenance}, {sandbox}, {exit_signal_col}");
         let sql = format!(
             "SELECT id, pid, ppid, root_pid, start_timestamp_ms, end_timestamp_ms,
                     comm, command, argv_json, cwd, exit_code, status{extra_cols}
@@ -589,7 +600,7 @@ impl SqliteStore {
                 argv: serde_json::from_str(&argv_json).unwrap_or_default(),
                 cwd: row.get(9)?,
                 exit_code: row.get::<_, Option<i64>>(10)?.map(|v| v as i32),
-                exit_signal: None,
+                exit_signal: row.get::<_, Option<i64>>(15)?.map(|v| v as i32),
                 status: row.get(11)?,
                 view_source: if has_view_source {
                     row.get::<_, Option<String>>(12)?
@@ -841,6 +852,7 @@ CREATE TABLE IF NOT EXISTS process_nodes (
   argv_json TEXT NOT NULL DEFAULT '[]',
   cwd TEXT,
   exit_code INTEGER,
+  exit_signal INTEGER,
   status TEXT,
   view_source TEXT NOT NULL,
   confidence REAL
@@ -1080,5 +1092,69 @@ mod tests {
         assert_eq!(row.correlation_status.as_deref(), Some("exact"));
         assert_eq!(row.correlation_version, Some(2));
         assert_eq!(row.completion_reason.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn process_node_exit_signal_round_trips_and_migrates_legacy_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("exit_signal.db");
+
+        // Create legacy table without exit_signal and verify read-only open tolerates it.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE process_nodes (
+                    id TEXT PRIMARY KEY, pid INTEGER NOT NULL, ppid INTEGER, root_pid INTEGER,
+                    start_timestamp_ms INTEGER, end_timestamp_ms INTEGER, comm TEXT, command TEXT,
+                    argv_json TEXT NOT NULL DEFAULT '[]', cwd TEXT, exit_code INTEGER, status TEXT,
+                    view_source TEXT NOT NULL, confidence REAL
+                );
+                INSERT INTO process_nodes (id, pid, comm, exit_code, status, view_source)
+                VALUES ('legacy-1', 100, 'sh', 0, 'success', 'view');",
+            )
+            .unwrap();
+        }
+        let ro = SqliteStore::open_readonly(&db).unwrap();
+        let legacy_rows = ro.process_node_rows().unwrap();
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(legacy_rows[0].exit_signal, None);
+        drop(ro);
+
+        // Re-open read-write (migrates column), upsert signaled/normal/nonzero exits, and verify.
+        let mut store = SqliteStore::open(&db).unwrap();
+        for (id, pid, exit_code, exit_signal, status) in [
+            ("p-term", 201, Some(0), Some(15), "failure"),
+            ("p-kill", 202, Some(0), Some(9), "failure"),
+            ("p-ok", 203, Some(0), None, "success"),
+            ("p-err", 204, Some(2), None, "failure"),
+        ] {
+            store
+                .process_node(&ProcessNodeRow {
+                    sandbox_id: None,
+                    id: id.to_string(),
+                    pid,
+                    ppid: Some(1),
+                    root_pid: None,
+                    start_timestamp_ms: Some(1000),
+                    end_timestamp_ms: Some(2000),
+                    comm: Some("worker".to_string()),
+                    command: None,
+                    argv: Vec::new(),
+                    cwd: None,
+                    exit_code,
+                    exit_signal,
+                    status: Some(status.to_string()),
+                    view_source: "view".to_string(),
+                    confidence: Some(1.0),
+                })
+                .unwrap();
+        }
+        let rows = store.process_node_rows().unwrap();
+        let by_id: std::collections::HashMap<_, _> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+        assert_eq!(by_id["p-term"].exit_signal, Some(15));
+        assert_eq!(by_id["p-kill"].exit_signal, Some(9));
+        assert_eq!(by_id["p-ok"].exit_signal, None);
+        assert_eq!(by_id["p-err"].exit_code, Some(2));
+        assert_eq!(by_id["p-err"].exit_signal, None);
     }
 }

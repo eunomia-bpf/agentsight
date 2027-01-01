@@ -1,3 +1,4 @@
+use super::StdioRpcId;
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 eunomia-bpf org.
 
@@ -615,6 +616,7 @@ impl MaterializedView {
             .get("rpc_id")
             .and_then(Value::as_str)
             .or(event.request_id.as_deref());
+        let rpc_id_key = stdio_rpc_id_key(payload.get("id"), rpc_id);
 
         if rpc_kind == "request" && event.method.as_deref() == Some("tools/call") {
             let Some(tool_name) = event
@@ -630,11 +632,11 @@ impl MaterializedView {
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or(Value::Null);
-            let key = rpc_id.map(|id| StdioRequestKey {
+            let key = rpc_id_key.map(|id| StdioRequestKey {
                 pid,
                 fd,
                 direction: direction.clone(),
-                rpc_id: id.to_string(),
+                rpc_id: id,
             });
             let row = ToolCallRow {
                 // JSON-RPC ids restart with every connection, so the row is
@@ -663,8 +665,8 @@ impl MaterializedView {
         }
 
         if matches!(rpc_kind, "response" | "error")
-            && let Some(rpc_id) = rpc_id
-            && let Some(mut row) = self.take_pending_stdio_tool(pid, &direction, rpc_id)
+            && let Some(rpc_id_key) = rpc_id_key.as_ref()
+            && let Some(mut row) = self.take_pending_stdio_tool(pid, &direction, rpc_id_key)
         {
             row.end_timestamp_ms = Some(event.timestamp_ms);
             row.duration_ms = Some(event.timestamp_ms.saturating_sub(row.timestamp_ms));
@@ -690,38 +692,57 @@ impl MaterializedView {
         &mut self,
         pid: u32,
         direction: &str,
-        rpc_id: &str,
+        rpc_id: &StdioRpcId,
     ) -> Option<ToolCallRow> {
+        enum Match<T> {
+            None,
+            One(T),
+            Ambiguous,
+        }
+        fn find_unique<I, T, F>(iter: I, mut pred: F) -> Match<T>
+        where
+            I: IntoIterator<Item = T>,
+            F: FnMut(&T) -> bool,
+        {
+            let mut matched = None;
+            for item in iter {
+                if pred(&item) {
+                    if matched.is_some() {
+                        return Match::Ambiguous;
+                    }
+                    matched = Some(item);
+                }
+            }
+            match matched {
+                Some(item) => Match::One(item),
+                None => Match::None,
+            }
+        }
+
         // JSON-RPC ids are scoped to the sender, so on one process a response
         // answers a request that travelled the other way (a server READs the
-        // request and WRITEs the response). A response in the same direction as
-        // a pending request is the peer answering one of its own requests that
-        // reuses the id, and must not complete the tool call.
-        let same_pid = self
-            .pending_stdio_tools
-            .keys()
-            .filter(|key| key.pid == pid && key.rpc_id == rpc_id && key.direction != direction)
-            .cloned()
-            .collect::<Vec<_>>();
-        if same_pid.len() == 1 {
-            return self.pending_stdio_tools.remove(&same_pid[0]);
+        // request and WRITEs the response).
+        match find_unique(self.pending_stdio_tools.keys(), |key| {
+            key.pid == pid && &key.rpc_id == rpc_id && key.direction != direction
+        }) {
+            Match::One(key) => {
+                let key = key.clone();
+                return self.pending_stdio_tools.remove(&key);
+            }
+            Match::Ambiguous => return None,
+            Match::None => {}
         }
-        if !same_pid.is_empty() {
-            // One process with several MCP peers (all-fds capture) reuses ids
-            // across its pipes, and no event says which pipes form a pair.
-            return None;
+        // Session-level stdio capture fallback: request in client, response in
+        // server (different PIDs, same direction).
+        match find_unique(self.pending_stdio_tools.keys(), |key| {
+            key.pid != pid && &key.rpc_id == rpc_id && key.direction == direction
+        }) {
+            Match::One(key) => {
+                let key = key.clone();
+                self.pending_stdio_tools.remove(&key)
+            }
+            _ => None,
         }
-        // A session-level stdio capture can observe the request in a client
-        // process and the response in the server process: both are WRITEs
-        // (or both READs) there. Fall back to the unique request id in another
-        // process seen in the same direction when the PIDs differ.
-        let other_pid = self
-            .pending_stdio_tools
-            .keys()
-            .filter(|key| key.pid != pid && key.rpc_id == rpc_id && key.direction == direction)
-            .cloned()
-            .collect::<Vec<_>>();
-        (other_pid.len() == 1).then(|| self.pending_stdio_tools.remove(&other_pid[0]))?
     }
 
     fn ingest_claude_telemetry(&mut self, event: &CanonicalEvent) -> ViewResult<()> {
@@ -1481,6 +1502,15 @@ fn llm_call_row(
         correlation_status: None,
         correlation_version: None,
         completion_reason: None,
+    }
+}
+
+fn stdio_rpc_id_key(payload_id: Option<&Value>, fallback_id: Option<&str>) -> Option<StdioRpcId> {
+    match payload_id {
+        Some(Value::Number(n)) => Some(StdioRpcId::Number(n.to_string())),
+        Some(Value::String(s)) => Some(StdioRpcId::String(s.clone())),
+        Some(Value::Null) | None => fallback_id.map(|id| StdioRpcId::String(id.to_string())),
+        Some(other) => Some(StdioRpcId::Other(other.to_string())),
     }
 }
 
@@ -2596,5 +2626,51 @@ mod tests {
         assert_eq!(tool.tool_name.as_deref(), Some("TodoWrite"));
         assert_eq!(tool.input["todos"][0]["content"], "ship");
         assert_eq!(tool.input["todos"][0]["status"], "in_progress");
+    }
+
+    #[test]
+    fn mcp_stdio_distinguishes_numeric_and_string_rpc_ids() {
+        let mut view = MaterializedView::new();
+        let make = |ts: u64, dir: &str, payload: Value| {
+            let mut ev = mcp_stdio_rpc(ts, 42, dir, payload);
+            // Match mcp_stdio::stringify_rpc_id, which formats both 1 and "1" as "1".
+            ev.data["rpc_id"] = json!("1");
+            ev
+        };
+        // Concurrent request with numeric id 1 and string id "1" on the same PID/FD.
+        view.ingest_event(&make(
+            1_000,
+            "READ",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "num_tool", "arguments": {}}}),
+        ))
+        .unwrap();
+        view.ingest_event(&make(
+            1_005,
+            "READ",
+            json!({"jsonrpc": "2.0", "id": "1", "method": "tools/call", "params": {"name": "str_tool", "arguments": {}}}),
+        ))
+        .unwrap();
+        // Answer string "1" first, then numeric 1.
+        view.ingest_event(&make(
+            1_015,
+            "WRITE",
+            json!({"jsonrpc": "2.0", "id": "1", "result": {"content": "str-reply"}}),
+        ))
+        .unwrap();
+        view.ingest_event(&make(
+            1_020,
+            "WRITE",
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": "num-reply"}}),
+        ))
+        .unwrap();
+
+        let rows = tool_rows(&view);
+        assert_eq!(rows.len(), 2);
+        let num_row = rows.iter().find(|r| r.tool_name.as_deref() == Some("num_tool")).unwrap();
+        let str_row = rows.iter().find(|r| r.tool_name.as_deref() == Some("str_tool")).unwrap();
+        assert_eq!(num_row.output["content"], "num-reply");
+        assert_eq!(str_row.output["content"], "str-reply");
+        assert_eq!(num_row.tool_call_id.as_deref(), Some("1"));
+        assert_eq!(str_row.tool_call_id.as_deref(), Some("1"));
     }
 }

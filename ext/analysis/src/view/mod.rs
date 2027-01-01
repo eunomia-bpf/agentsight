@@ -73,11 +73,18 @@ struct ViewCounts {
 /// Identity of an open stdio request. A JSON-RPC id is only unique per sender
 /// and connection, so the id alone, or with the PID, can name several requests.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum StdioRpcId {
+    Number(String),
+    String(String),
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StdioRequestKey {
     pid: u32,
     fd: Option<i64>,
     direction: String,
-    rpc_id: String,
+    rpc_id: StdioRpcId,
 }
 
 #[derive(Debug, Clone)]
