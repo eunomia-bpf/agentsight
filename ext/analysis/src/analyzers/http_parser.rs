@@ -993,9 +993,17 @@ impl HTTP1ConnectionState {
             }
         }
 
-        // A recognizable new start resynchronizes the stream: an incomplete
-        // message still pending can no longer complete.
-        if sse.is_none() && looks_like_http1_start(bytes) && !buffer.is_empty() {
+        // A recognizable new start resynchronizes an unframed/garbled buffer,
+        // but never discard an incomplete Content-Length or chunked message
+        // whose body fragment happens to begin with an HTTP-looking line.
+        if sse.is_none()
+            && looks_like_http1_start(bytes)
+            && !buffer.is_empty()
+            && !matches!(
+                http1_partial_framing(buffer),
+                PartialFraming::ContentLength { .. } | PartialFraming::Chunked { .. }
+            )
+        {
             buffer.clear();
             metadata.fragments.clear();
         }
@@ -1070,22 +1078,15 @@ impl HTTP1ConnectionState {
                     let truncated_message = truncated_http1_message(retained);
                     let message_event = event_with_consumed_metadata(event, metadata, consumed);
                     if let Some((message, body_captured_bytes)) = truncated_message {
-                        let (exchange_id, method) = http1_route_message(
-                            &message,
-                            &message_event,
-                            connection,
-                            pending,
-                            next_request_seq,
-                            websocket,
-                        );
-                        outcome.events.push(HTTPParser::create_http_event(
+                        outcome.events.push(emit_http1_message(
                             tid,
                             message,
                             &message_event,
                             include_raw_data,
                             connection,
-                            exchange_id,
-                            method,
+                            pending,
+                            next_request_seq,
+                            websocket,
                             Some(Http1Truncation {
                                 reason: TRUNCATION_BODY_LIMIT,
                                 body_captured_bytes,
@@ -1099,22 +1100,15 @@ impl HTTP1ConnectionState {
                 } => {
                     buffer.drain(..consumed);
                     let message_event = event_with_consumed_metadata(event, metadata, consumed);
-                    let (exchange_id, method) = http1_route_message(
-                        &message,
-                        &message_event,
-                        connection,
-                        pending,
-                        next_request_seq,
-                        websocket,
-                    );
-                    outcome.events.push(HTTPParser::create_http_event(
+                    outcome.events.push(emit_http1_message(
                         tid,
                         *message,
                         &message_event,
                         include_raw_data,
                         connection,
-                        exchange_id,
-                        method,
+                        pending,
+                        next_request_seq,
+                        websocket,
                         None,
                     ));
                 }
@@ -1190,22 +1184,15 @@ impl HTTP1ConnectionState {
         let retained = &buffer[..have.min(MAX_HTTP1_BUFFER_BYTES)];
         if let Some((message, body_captured_bytes)) = truncated_http1_message(retained) {
             let message_event = event_with_consumed_metadata(event, metadata, have);
-            let (exchange_id, method) = http1_route_message(
-                &message,
-                &message_event,
-                connection,
-                pending,
-                next_request_seq,
-                websocket,
-            );
-            outcome.events.push(HTTPParser::create_http_event(
+            outcome.events.push(emit_http1_message(
                 tid,
                 message,
                 &message_event,
                 include_raw_data,
                 connection,
-                exchange_id,
-                method,
+                pending,
+                next_request_seq,
+                websocket,
                 Some(Http1Truncation {
                     reason,
                     body_captured_bytes,
@@ -1241,6 +1228,38 @@ impl HTTP1ConnectionState {
 
 /// Merge the capture metadata of the fragments making up the first `consumed`
 /// buffered bytes into a copy of `event`.
+#[allow(clippy::too_many_arguments)]
+fn emit_http1_message(
+    tid: u64,
+    message: HTTPMessage,
+    message_event: &Event,
+    include_raw_data: bool,
+    connection: &ConnectionIdentity,
+    pending: &mut VecDeque<(String, bool)>,
+    next_request_seq: &mut u64,
+    websocket: &mut WebSocketState,
+    truncation: Option<Http1Truncation>,
+) -> Event {
+    let (exchange_id, method) = http1_route_message(
+        &message,
+        message_event,
+        connection,
+        pending,
+        next_request_seq,
+        websocket,
+    );
+    HTTPParser::create_http_event(
+        tid,
+        message,
+        message_event,
+        include_raw_data,
+        connection,
+        exchange_id,
+        method,
+        truncation,
+    )
+}
+
 fn event_with_consumed_metadata(
     event: &Event,
     metadata: &mut FragmentBuffer,
@@ -1985,10 +2004,13 @@ fn looks_like_http1_fragment(bytes: &[u8]) -> bool {
         })
 }
 
+const HTTP2_CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
 fn looks_like_http2_bytes(bytes: &[u8]) -> bool {
-    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    bytes.starts_with(PREFACE)
-        || (!bytes.is_empty() && bytes.len() < PREFACE.len() && PREFACE.starts_with(bytes))
+    bytes.starts_with(HTTP2_CLIENT_PREFACE)
+        || (!bytes.is_empty()
+            && bytes.len() < HTTP2_CLIENT_PREFACE.len()
+            && HTTP2_CLIENT_PREFACE.starts_with(bytes))
         || (bytes.len() >= 9
             && bytes[3] <= 0x9
             && (((bytes[0] as usize) << 16) | ((bytes[1] as usize) << 8) | bytes[2] as usize)
@@ -2540,62 +2562,18 @@ impl HTTP2State {
                         break;
                     }
                     if frame.flags & 0x4 != 0 {
-                        if let Some(headers) = self.decode_headers(direction, fragment) {
-                            let state = self.streams.entry(key).or_default();
-                            apply_headers(state, direction, headers);
-                            if frame.flags & 0x1 == 0
-                                && direction == HTTP2Direction::Response
-                                && connection.exact
-                                && is_streamed_sse(&state.response_headers)
-                                && !state.response_emitted
-                            {
-                                let mut output = create_http2_response_event(
-                                    connection,
-                                    tid,
-                                    frame.stream_id,
-                                    state,
-                                    original_event,
-                                    include_raw_data,
-                                );
-                                set_response_chunk(&mut output, &[], false, include_raw_data);
-                                events.push(output);
-                            }
-                            if frame.flags & 0x1 != 0 {
-                                match direction {
-                                    HTTP2Direction::Request if !state.request_emitted => {
-                                        events.push(create_http2_request_event(
-                                            connection,
-                                            tid,
-                                            frame.stream_id,
-                                            state,
-                                            original_event,
-                                            include_raw_data,
-                                        ));
-                                        state.request_emitted = true;
-                                    }
-                                    HTTP2Direction::Response if !state.response_emitted => {
-                                        events.push(create_http2_response_event(
-                                            connection,
-                                            tid,
-                                            frame.stream_id,
-                                            state,
-                                            original_event,
-                                            include_raw_data,
-                                        ));
-                                        state.response_emitted = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        } else {
-                            self.streams.remove(&key);
-                            events.push(http2_terminal_event(
-                                original_event,
-                                connection,
-                                frame.stream_id,
-                                "protocol_error",
-                            ));
-                        }
+                        self.apply_complete_headers_block(
+                            direction,
+                            key,
+                            frame.stream_id,
+                            fragment,
+                            frame.flags & 0x1 != 0,
+                            connection,
+                            tid,
+                            original_event,
+                            include_raw_data,
+                            &mut events,
+                        );
                     } else if fragment.len() <= MAX_HTTP2_HEADER_BLOCK_BYTES {
                         self.pending_headers.insert(
                             (direction, key),
@@ -2654,64 +2632,18 @@ impl HTTP2State {
                         continue;
                     }
                     if frame.flags & 0x4 != 0 {
-                        if let Some(headers) =
-                            self.decode_headers(pending.direction, &pending.block)
-                        {
-                            let state = self.streams.entry(key).or_default();
-                            apply_headers(state, pending.direction, headers);
-                            if !pending.end_stream
-                                && pending.direction == HTTP2Direction::Response
-                                && connection.exact
-                                && is_streamed_sse(&state.response_headers)
-                                && !state.response_emitted
-                            {
-                                let mut output = create_http2_response_event(
-                                    connection,
-                                    tid,
-                                    frame.stream_id,
-                                    state,
-                                    original_event,
-                                    include_raw_data,
-                                );
-                                set_response_chunk(&mut output, &[], false, include_raw_data);
-                                events.push(output);
-                            }
-                            if pending.end_stream {
-                                match pending.direction {
-                                    HTTP2Direction::Request if !state.request_emitted => {
-                                        events.push(create_http2_request_event(
-                                            connection,
-                                            tid,
-                                            frame.stream_id,
-                                            state,
-                                            original_event,
-                                            include_raw_data,
-                                        ));
-                                        state.request_emitted = true;
-                                    }
-                                    HTTP2Direction::Response if !state.response_emitted => {
-                                        events.push(create_http2_response_event(
-                                            connection,
-                                            tid,
-                                            frame.stream_id,
-                                            state,
-                                            original_event,
-                                            include_raw_data,
-                                        ));
-                                        state.response_emitted = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        } else {
-                            self.streams.remove(&key);
-                            events.push(http2_terminal_event(
-                                original_event,
-                                connection,
-                                frame.stream_id,
-                                "protocol_error",
-                            ));
-                        }
+                        self.apply_complete_headers_block(
+                            pending.direction,
+                            key,
+                            frame.stream_id,
+                            &pending.block,
+                            pending.end_stream,
+                            connection,
+                            tid,
+                            original_event,
+                            include_raw_data,
+                            &mut events,
+                        );
                     } else {
                         self.pending_headers.insert((direction, key), pending);
                     }
@@ -2847,6 +2779,78 @@ impl HTTP2State {
     /// Consumes a frame of a stream direction cut by capture loss. A header
     /// block is still decoded, since HPACK state is shared by the connection.
     /// Returns false when the frame cannot be consumed safely.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_complete_headers_block(
+        &mut self,
+        direction: HTTP2Direction,
+        key: u32,
+        stream_id: u32,
+        block: &[u8],
+        end_stream: bool,
+        connection: &ConnectionIdentity,
+        tid: u64,
+        original_event: &Event,
+        include_raw_data: bool,
+        events: &mut Vec<Event>,
+    ) {
+        let Some(headers) = self.decode_headers(direction, block) else {
+            self.streams.remove(&key);
+            events.push(http2_terminal_event(
+                original_event,
+                connection,
+                stream_id,
+                "protocol_error",
+            ));
+            return;
+        };
+        let state = self.streams.entry(key).or_default();
+        apply_headers(state, direction, headers);
+        if !end_stream
+            && direction == HTTP2Direction::Response
+            && connection.exact
+            && is_streamed_sse(&state.response_headers)
+            && !state.response_emitted
+        {
+            let mut output = create_http2_response_event(
+                connection,
+                tid,
+                stream_id,
+                state,
+                original_event,
+                include_raw_data,
+            );
+            set_response_chunk(&mut output, &[], false, include_raw_data);
+            events.push(output);
+        }
+        if end_stream {
+            match direction {
+                HTTP2Direction::Request if !state.request_emitted => {
+                    events.push(create_http2_request_event(
+                        connection,
+                        tid,
+                        stream_id,
+                        state,
+                        original_event,
+                        include_raw_data,
+                    ));
+                    state.request_emitted = true;
+                }
+                HTTP2Direction::Response if !state.response_emitted => {
+                    events.push(create_http2_response_event(
+                        connection,
+                        tid,
+                        stream_id,
+                        state,
+                        original_event,
+                        include_raw_data,
+                    ));
+                    state.response_emitted = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn consume_lost_stream_frame(&mut self, direction: HTTP2Direction, frame: &HTTP2Frame) -> bool {
         let key = (direction, frame.stream_id);
         match frame.frame_type {
@@ -2927,13 +2931,15 @@ fn direction_from_function(function: &str) -> Option<HTTP2Direction> {
 }
 
 fn parse_http2_frame_prefix(mut bytes: &[u8]) -> Option<(Vec<HTTP2Frame>, usize)> {
-    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     let original_len = bytes.len();
     let mut prefix_len = 0usize;
-    if bytes.starts_with(PREFACE) {
-        bytes = &bytes[PREFACE.len()..];
-        prefix_len = PREFACE.len();
-    } else if !bytes.is_empty() && bytes.len() < PREFACE.len() && PREFACE.starts_with(bytes) {
+    if bytes.starts_with(HTTP2_CLIENT_PREFACE) {
+        bytes = &bytes[HTTP2_CLIENT_PREFACE.len()..];
+        prefix_len = HTTP2_CLIENT_PREFACE.len();
+    } else if !bytes.is_empty()
+        && bytes.len() < HTTP2_CLIENT_PREFACE.len()
+        && HTTP2_CLIENT_PREFACE.starts_with(bytes)
+    {
         return Some((Vec::new(), 0));
     }
     if bytes.len() < 9 {
@@ -3030,26 +3036,27 @@ fn data_payload(flags: u8, payload: &[u8]) -> &[u8] {
     }
 }
 
-fn create_http2_request_event(
+#[allow(clippy::too_many_arguments)]
+fn build_http2_event(
     connection: &ConnectionIdentity,
     tid: u64,
     stream_id: u32,
-    state: &HTTP2StreamState,
+    message_type: &str,
+    first_line: String,
+    method: Option<String>,
+    path: Option<String>,
+    status_code: Option<u16>,
+    headers: &HashMap<String, String>,
+    raw_body: &[u8],
+    capture_metadata: super::capture_metadata::CaptureMetadata,
     original_event: &Event,
     include_raw_data: bool,
 ) -> Event {
-    let method = state.request_headers.get(":method").cloned();
-    let path = state.request_headers.get(":path").cloned();
-    let first_line = format!(
-        "{} {} HTTP/2",
-        method.as_deref().unwrap_or("HTTP"),
-        path.as_deref().unwrap_or("/")
-    );
-    let body = body_string(&state.request_body);
-    let body_hex = (!state.request_body.is_empty()).then(|| hex::encode(&state.request_body));
-    let total_size = headers_size(&state.request_headers) + state.request_body.len();
+    let body = body_string(raw_body);
+    let body_hex = (!raw_body.is_empty()).then(|| hex::encode(raw_body));
+    let total_size = headers_size(headers) + raw_body.len();
     HTTPEvent {
-        capture_metadata: state.request_capture_metadata.capture.finish(),
+        capture_metadata,
         tid,
         connection_id: Some(connection.id.clone()),
         connection_generation: Some(connection.generation),
@@ -3069,14 +3076,14 @@ fn create_http2_request_event(
         correlation_version: if connection.exact { 2 } else { 1 },
         completion_reason: Some("done".to_string()),
         end_stream: true,
-        message_type: "request".to_string(),
+        message_type: message_type.to_string(),
         first_line,
         method,
         path,
         protocol: Some("HTTP/2".to_string()),
-        status_code: None,
+        status_code,
         status_text: None,
-        headers: state.request_headers.clone(),
+        headers: headers.clone(),
         content_length: body.as_ref().map(String::len),
         has_body: body.is_some(),
         is_chunked: false,
@@ -3084,14 +3091,45 @@ fn create_http2_request_event(
         body_hex,
         total_size,
         original_source: "ssl.http2".to_string(),
-        raw_data: include_raw_data
-            .then(|| String::from_utf8_lossy(&state.request_body).to_string()),
+        raw_data: include_raw_data.then(|| String::from_utf8_lossy(raw_body).to_string()),
         body_truncated: false,
         bodyless: false,
         body_truncation_reason: None,
         body_captured_bytes: None,
     }
     .to_event(original_event)
+}
+
+fn create_http2_request_event(
+    connection: &ConnectionIdentity,
+    tid: u64,
+    stream_id: u32,
+    state: &HTTP2StreamState,
+    original_event: &Event,
+    include_raw_data: bool,
+) -> Event {
+    let method = state.request_headers.get(":method").cloned();
+    let path = state.request_headers.get(":path").cloned();
+    let first_line = format!(
+        "{} {} HTTP/2",
+        method.as_deref().unwrap_or("HTTP"),
+        path.as_deref().unwrap_or("/")
+    );
+    build_http2_event(
+        connection,
+        tid,
+        stream_id,
+        "request",
+        first_line,
+        method,
+        path,
+        None,
+        &state.request_headers,
+        &state.request_body,
+        state.request_capture_metadata.capture.finish(),
+        original_event,
+        include_raw_data,
+    )
 }
 
 fn create_http2_response_event(
@@ -3108,53 +3146,21 @@ fn create_http2_response_event(
         .and_then(|s| s.parse::<u16>().ok())
         .or(Some(200));
     let first_line = format!("HTTP/2 {}", status_code.unwrap_or(200));
-    let body = body_string(&state.response_body);
-    let body_hex = (!state.response_body.is_empty()).then(|| hex::encode(&state.response_body));
-    let total_size = headers_size(&state.response_headers) + state.response_body.len();
-    let mut output = HTTPEvent {
-        capture_metadata: state.response_capture_metadata.capture.finish(),
+    let mut output = build_http2_event(
+        connection,
         tid,
-        connection_id: Some(connection.id.clone()),
-        connection_generation: Some(connection.generation),
-        stream_id: Some(stream_id),
-        http_exchange_id: Some(format!("http-{}-h2-{stream_id}", connection.id)),
-        correlation_method: Some(if connection.exact {
-            "h2_stream".to_string()
-        } else {
-            "legacy_pid_tid_single".to_string()
-        }),
-        correlation_status: Some(if connection.exact {
-            "exact".to_string()
-        } else {
-            "inferred".to_string()
-        }),
-        confidence: Some(if connection.exact { 1.0 } else { 0.75 }),
-        correlation_version: if connection.exact { 2 } else { 1 },
-        completion_reason: Some("done".to_string()),
-        end_stream: true,
-        message_type: "response".to_string(),
+        stream_id,
+        "response",
         first_line,
-        method: None,
-        path: None,
-        protocol: Some("HTTP/2".to_string()),
+        None,
+        None,
         status_code,
-        status_text: None,
-        headers: state.response_headers.clone(),
-        content_length: body.as_ref().map(String::len),
-        has_body: body.is_some(),
-        is_chunked: false,
-        body,
-        body_hex,
-        total_size,
-        original_source: "ssl.http2".to_string(),
-        raw_data: include_raw_data
-            .then(|| String::from_utf8_lossy(&state.response_body).to_string()),
-        body_truncated: false,
-        bodyless: false,
-        body_truncation_reason: None,
-        body_captured_bytes: None,
-    }
-    .to_event(original_event);
+        &state.response_headers,
+        &state.response_body,
+        state.response_capture_metadata.capture.finish(),
+        original_event,
+        include_raw_data,
+    );
     if connection.exact && is_streamed_sse(&state.response_headers) {
         set_response_chunk(&mut output, &state.response_body, true, include_raw_data);
     }
@@ -5861,5 +5867,27 @@ Content-Length: {}\r\n\r\n{body}",
         assert!(output.iter().any(|e| {
             e.source == "http_correlation" && e.data["completion_reason"] == "capture_loss"
         }));
+    }
+
+    #[tokio::test]
+    async fn http1_body_fragment_starting_with_http_line_does_not_discard_message() {
+        let body = b"prefix\nGET /quoted HTTP/1.1\r\nHost: example\r\n\r\n";
+        let head = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: api.example.test\r\nContent-Length: {}\r\n\r\nprefix\n",
+            body.len()
+        );
+        let tail_chunk = b"GET /quoted HTTP/1.1\r\nHost: example\r\n\r\n";
+        let output = run_parser(vec![
+            ssl_event(1, "WRITE/SEND", head.into_bytes()),
+            ssl_event(2, "WRITE/SEND", tail_chunk.to_vec()),
+        ])
+        .await;
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 1, "{output:#?}");
+        assert_eq!(parsed[0].data["path"], "/v1/messages");
+        assert_eq!(
+            parsed[0].data["body"].as_str(),
+            Some(std::str::from_utf8(body).unwrap())
+        );
     }
 }
