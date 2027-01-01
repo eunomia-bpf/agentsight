@@ -13,7 +13,8 @@ use crate::view::{
     CanonicalEvent, EventKind, body_json, extract_model, extract_token_usage,
     extract_token_usage_from_sse, normalize_event, provider_from_host,
 };
-use crate::view::{MaterializedView, PendingRequest, StdioRequestKey};
+use crate::view::{MaterializedView, PendingRequest, StdioRequestKey, StdioRpcId};
+use std::collections::HashSet;
 use serde_json::Value;
 
 const PENDING_REQUEST_TTL_MS: u64 = 5 * 60 * 1_000;
@@ -393,12 +394,7 @@ impl MaterializedView {
             .clone()
             .or_else(|| req.correlation_status.clone());
         call_row.correlation_version = resp.correlation_version.or(req.correlation_version);
-        call_row.completion_reason = resp.completion_reason.clone();
-        if resp.attributes.get("incomplete").and_then(Value::as_bool) == Some(true) {
-            call_row.status = "partial".to_string();
-        } else if resp.completion_reason.as_deref() == Some("error") {
-            call_row.status = "error".to_string();
-        }
+        apply_response_outcome(&mut call_row, resp);
         if let Some(usage) = self.ingest_response_usage_and_tools(
             resp,
             &llm_call_id,
@@ -422,10 +418,10 @@ impl MaterializedView {
             Some(&model),
             "call",
             req.host.as_deref(),
-            if status_code.map(|c| c >= 400).unwrap_or(false) {
-                "failure"
-            } else {
-                "success"
+            match call_row.status.as_str() {
+                "error" => "failure",
+                "partial" => "partial",
+                _ => "success",
             },
             "LLM call",
             response_body.as_ref(),
@@ -518,12 +514,7 @@ impl MaterializedView {
         call_row.correlation_method = resp.correlation_method.clone();
         call_row.correlation_status = Some("unlinked".to_string());
         call_row.correlation_version = resp.correlation_version;
-        call_row.completion_reason = resp.completion_reason.clone();
-        if resp.attributes.get("incomplete").and_then(Value::as_bool) == Some(true) {
-            call_row.status = "partial".to_string();
-        } else if resp.completion_reason.as_deref() == Some("error") {
-            call_row.status = "error".to_string();
-        }
+        apply_response_outcome(&mut call_row, resp);
         if let Some(usage) = self.ingest_response_usage_and_tools(
             resp,
             &llm_call_id,
@@ -547,7 +538,11 @@ impl MaterializedView {
             Some(&model),
             "response",
             resp.host.as_deref(),
-            "orphan_response",
+            match call_row.status.as_str() {
+                "error" => "failure",
+                "partial" => "partial",
+                _ => "orphan_response",
+            },
             "LLM response",
             response_body.as_ref(),
             0.35,
@@ -625,6 +620,7 @@ impl MaterializedView {
             .get("rpc_id")
             .and_then(Value::as_str)
             .or(event.request_id.as_deref());
+        let rpc_id_key = stdio_rpc_id_key(payload.get("id"), rpc_id);
 
         if rpc_kind == "request" && event.method.as_deref() == Some("tools/call") {
             let Some(tool_name) = event
@@ -640,11 +636,11 @@ impl MaterializedView {
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or(Value::Null);
-            let key = rpc_id.map(|id| StdioRequestKey {
+            let key = rpc_id_key.map(|id| StdioRequestKey {
                 pid,
                 fd,
                 direction: direction.clone(),
-                rpc_id: id.to_string(),
+                rpc_id: id,
             });
             let row = ToolCallRow {
                 // JSON-RPC ids restart with every connection, so the row is
@@ -673,8 +669,8 @@ impl MaterializedView {
         }
 
         if matches!(rpc_kind, "response" | "error")
-            && let Some(rpc_id) = rpc_id
-            && let Some(mut row) = self.take_pending_stdio_tool(pid, &direction, rpc_id)
+            && let Some(rpc_id_key) = rpc_id_key.as_ref()
+            && let Some(mut row) = self.take_pending_stdio_tool(pid, &direction, rpc_id_key)
         {
             row.end_timestamp_ms = Some(event.timestamp_ms);
             row.duration_ms = Some(event.timestamp_ms.saturating_sub(row.timestamp_ms));
@@ -700,38 +696,57 @@ impl MaterializedView {
         &mut self,
         pid: u32,
         direction: &str,
-        rpc_id: &str,
+        rpc_id: &StdioRpcId,
     ) -> Option<ToolCallRow> {
+        enum Match<T> {
+            None,
+            One(T),
+            Ambiguous,
+        }
+        fn find_unique<I, T, F>(iter: I, mut pred: F) -> Match<T>
+        where
+            I: IntoIterator<Item = T>,
+            F: FnMut(&T) -> bool,
+        {
+            let mut matched = None;
+            for item in iter {
+                if pred(&item) {
+                    if matched.is_some() {
+                        return Match::Ambiguous;
+                    }
+                    matched = Some(item);
+                }
+            }
+            match matched {
+                Some(item) => Match::One(item),
+                None => Match::None,
+            }
+        }
+
         // JSON-RPC ids are scoped to the sender, so on one process a response
         // answers a request that travelled the other way (a server READs the
-        // request and WRITEs the response). A response in the same direction as
-        // a pending request is the peer answering one of its own requests that
-        // reuses the id, and must not complete the tool call.
-        let same_pid = self
-            .pending_stdio_tools
-            .keys()
-            .filter(|key| key.pid == pid && key.rpc_id == rpc_id && key.direction != direction)
-            .cloned()
-            .collect::<Vec<_>>();
-        if same_pid.len() == 1 {
-            return self.pending_stdio_tools.remove(&same_pid[0]);
+        // request and WRITEs the response).
+        match find_unique(self.pending_stdio_tools.keys(), |key| {
+            key.pid == pid && key.rpc_id.matches(rpc_id) && key.direction != direction
+        }) {
+            Match::One(key) => {
+                let key = key.clone();
+                return self.pending_stdio_tools.remove(&key);
+            }
+            Match::Ambiguous => return None,
+            Match::None => {}
         }
-        if !same_pid.is_empty() {
-            // One process with several MCP peers (all-fds capture) reuses ids
-            // across its pipes, and no event says which pipes form a pair.
-            return None;
+        // Session-level stdio capture fallback: request in client, response in
+        // server (different PIDs, same direction).
+        match find_unique(self.pending_stdio_tools.keys(), |key| {
+            key.pid != pid && key.rpc_id.matches(rpc_id) && key.direction == direction
+        }) {
+            Match::One(key) => {
+                let key = key.clone();
+                self.pending_stdio_tools.remove(&key)
+            }
+            _ => None,
         }
-        // A session-level stdio capture can observe the request in a client
-        // process and the response in the server process: both are WRITEs
-        // (or both READs) there. Fall back to the unique request id in another
-        // process seen in the same direction when the PIDs differ.
-        let other_pid = self
-            .pending_stdio_tools
-            .keys()
-            .filter(|key| key.pid != pid && key.rpc_id == rpc_id && key.direction == direction)
-            .cloned()
-            .collect::<Vec<_>>();
-        (other_pid.len() == 1).then(|| self.pending_stdio_tools.remove(&other_pid[0]))?
     }
 
     fn ingest_claude_telemetry(&mut self, event: &CanonicalEvent) -> ViewResult<()> {
@@ -800,7 +815,7 @@ impl MaterializedView {
                     end_timestamp_ms: Some(event.timestamp_ms),
                     duration_ms,
                     status: Some("completed".to_string()),
-                    input: serde_json::json!({}),
+                    input: serde_json::Value::Object(serde_json::Map::new()),
                     output: serde_json::json!({}),
                     related_pid: Some(pid),
                     related_event_id: Some(event.event_id.clone()),
@@ -856,6 +871,39 @@ impl MaterializedView {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_observed_sse_tool(
+        &mut self,
+        event: &CanonicalEvent,
+        llm_call_id: &str,
+        pid: u32,
+        confidence: f32,
+        name: &str,
+        tool_call_id: Option<&str>,
+        fallback_id: String,
+        input: Value,
+    ) -> ViewResult<()> {
+        let tool_id = tool_call_id.map(str::to_string).unwrap_or(fallback_id);
+        self.emit_tool_call(ToolCallRow {
+            id: format!("tool-{llm_call_id}-{tool_id}"),
+            session_id: None,
+            conversation_id: Some(format!("conv-{llm_call_id}")),
+            timestamp_ms: event.timestamp_ms,
+            tool_name: Some(name.to_string()),
+            tool_call_id: tool_call_id.map(str::to_string),
+            start_timestamp_ms: Some(event.timestamp_ms),
+            end_timestamp_ms: None,
+            duration_ms: None,
+            status: Some("observed".to_string()),
+            input,
+            output: Value::Null,
+            related_pid: Some(pid),
+            related_event_id: Some(event.event_id.clone()),
+            view_source: "view".to_string(),
+            confidence: Some(confidence),
+        })
+    }
+
     fn ingest_sse_tools(
         &mut self,
         event: &CanonicalEvent,
@@ -863,39 +911,83 @@ impl MaterializedView {
         pid: u32,
         confidence: f32,
     ) -> ViewResult<()> {
-        if let Some(openai_json) = event
+        let parsed_json = event
             .attributes
             .get("json_content")
             .and_then(Value::as_str)
-            .and_then(parse_json_str)
-            && let Some(tool_calls) = openai_json.get("tool_calls").and_then(Value::as_array)
+            .and_then(parse_json_str);
+
+        if let Some(tool_calls) = parsed_json
+            .as_ref()
+            .and_then(|json| json.get("tool_calls"))
+            .and_then(Value::as_array)
         {
             for (idx, tool_call) in tool_calls.iter().enumerate() {
                 let function = tool_call.get("function").unwrap_or(&Value::Null);
                 let name = function.get("name").and_then(Value::as_str).unwrap_or("?");
                 let tool_call_id = tool_call.get("id").and_then(Value::as_str);
                 let arguments = function.get("arguments").and_then(Value::as_str);
-                let tool_id = tool_call_id
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("openai-tool-{idx}"));
-                self.emit_tool_call(ToolCallRow {
-                    id: format!("tool-{llm_call_id}-{tool_id}"),
-                    session_id: None,
-                    conversation_id: Some(format!("conv-{llm_call_id}")),
-                    timestamp_ms: event.timestamp_ms,
-                    tool_name: Some(name.to_string()),
-                    tool_call_id: tool_call_id.map(str::to_string),
-                    start_timestamp_ms: Some(event.timestamp_ms),
-                    end_timestamp_ms: None,
-                    duration_ms: None,
-                    status: Some("observed".to_string()),
-                    input: parse_optional_json(arguments),
-                    output: Value::Null,
-                    related_pid: Some(pid),
-                    related_event_id: Some(event.event_id.clone()),
-                    view_source: "view".to_string(),
-                    confidence: Some(confidence),
-                })?;
+                self.emit_observed_sse_tool(
+                    event,
+                    llm_call_id,
+                    pid,
+                    confidence,
+                    name,
+                    tool_call_id,
+                    format!("openai-tool-{idx}"),
+                    parse_optional_json(arguments),
+                )?;
+            }
+        }
+
+        // Prefer reconstructed Anthropic content_blocks from SSEProcessor, which
+        // carry arguments streamed across `input_json_delta` frames, and merge any
+        // additional tool_use entries that only appear in legacy `sse_events`.
+        let mut emitted_tool_ids: HashSet<String> = HashSet::new();
+        let mut emitted_block_indices: HashSet<u64> = HashSet::new();
+        if let Some(blocks) = parsed_json
+            .as_ref()
+            .and_then(|json| json.get("content_blocks"))
+            .and_then(Value::as_array)
+        {
+            for (idx, block) in blocks.iter().enumerate() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
+                let tool_call_id = block.get("id").and_then(Value::as_str);
+                if let Some(id) = tool_call_id {
+                    emitted_tool_ids.insert(id.to_string());
+                }
+                if let Some(block_idx) = block.get("index").and_then(Value::as_u64) {
+                    emitted_block_indices.insert(block_idx);
+                }
+                let is_complete = block
+                    .get("complete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let input = match block.get("input") {
+                    Some(v) if !v.is_null() => v.clone(),
+                    _ if is_complete => {
+                        let partial = block.get("partial_json").and_then(Value::as_str);
+                        if partial.is_none_or(|s| s.trim().is_empty()) {
+                            Value::Object(serde_json::Map::new())
+                        } else {
+                            parse_optional_json(partial)
+                        }
+                    }
+                    _ => Value::Null,
+                };
+                self.emit_observed_sse_tool(
+                    event,
+                    llm_call_id,
+                    pid,
+                    confidence,
+                    name,
+                    tool_call_id,
+                    format!("tool-{idx}"),
+                    input,
+                )?;
             }
         }
 
@@ -911,28 +1003,28 @@ impl MaterializedView {
             }
             let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
             let tool_call_id = block.get("id").and_then(Value::as_str);
+            if tool_call_id.is_some_and(|id| emitted_tool_ids.contains(id)) {
+                continue;
+            }
+            if tool_call_id.is_none()
+                && sse
+                    .pointer("/parsed_data/index")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|block_idx| emitted_block_indices.contains(&block_idx))
+            {
+                continue;
+            }
             let input_json = block.get("input").map(Value::to_string);
-            let tool_id = tool_call_id
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("tool-{idx}"));
-            self.emit_tool_call(ToolCallRow {
-                id: format!("tool-{llm_call_id}-{tool_id}"),
-                session_id: None,
-                conversation_id: Some(format!("conv-{llm_call_id}")),
-                timestamp_ms: event.timestamp_ms,
-                tool_name: Some(name.to_string()),
-                tool_call_id: tool_call_id.map(str::to_string),
-                start_timestamp_ms: Some(event.timestamp_ms),
-                end_timestamp_ms: None,
-                duration_ms: None,
-                status: Some("observed".to_string()),
-                input: parse_optional_json(input_json.as_deref()),
-                output: Value::Null,
-                related_pid: Some(pid),
-                related_event_id: Some(event.event_id.clone()),
-                view_source: "view".to_string(),
-                confidence: Some(confidence),
-            })?;
+            self.emit_observed_sse_tool(
+                event,
+                llm_call_id,
+                pid,
+                confidence,
+                name,
+                tool_call_id,
+                format!("tool-{idx}"),
+                parse_optional_json(input_json.as_deref()),
+            )?;
         }
         Ok(())
     }
@@ -1433,6 +1525,45 @@ fn llm_call_row(
         correlation_status: None,
         correlation_version: None,
         completion_reason: None,
+    }
+}
+
+fn stdio_rpc_id_key(payload_id: Option<&Value>, fallback_id: Option<&str>) -> Option<StdioRpcId> {
+    match payload_id {
+        Some(Value::Number(n)) => Some(StdioRpcId::Number(n.to_string())),
+        Some(Value::String(s)) => Some(StdioRpcId::String(s.clone())),
+        Some(Value::Null) => None,
+        Some(other) => Some(StdioRpcId::Other(other.to_string())),
+        None => fallback_id.map(|id| StdioRpcId::Untyped(id.to_string())),
+    }
+}
+
+fn is_incomplete_completion_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(
+            "truncated"
+                | "capture_end"
+                | "capture_loss"
+                | "decompression_error"
+                | "evicted"
+                | "timeout"
+                | "protocol_error"
+        )
+    )
+}
+
+fn apply_response_outcome(call_row: &mut LlmCallRow, resp: &CanonicalEvent) {
+    call_row.completion_reason = resp.completion_reason.clone();
+    let incomplete = resp.attributes.get("incomplete").and_then(Value::as_bool) == Some(true)
+        || resp.attributes.get("body_truncated").and_then(Value::as_bool) == Some(true)
+        || is_incomplete_completion_reason(resp.completion_reason.as_deref());
+    if resp.completion_reason.as_deref() == Some("error")
+        || call_row.status_code.is_some_and(|code| code >= 400)
+    {
+        call_row.status = "error".to_string();
+    } else if incomplete {
+        call_row.status = "partial".to_string();
     }
 }
 
@@ -2381,5 +2512,319 @@ mod tests {
         assert_eq!(row.status.as_deref(), Some("success"));
         assert_eq!(row.duration_ms, Some(25));
         assert_eq!(row.output["content"][0]["text"], "echo:hello");
+    }
+
+    #[test]
+    fn truncated_http_200_and_sse_provider_error_align_call_and_audit_status() {
+        let mut view = MaterializedView::new();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_000,
+            "http_parser".to_string(),
+            50,
+            "agent".to_string(),
+            json!({
+                "tid": 7,
+                "message_type": "request",
+                "http_exchange_id": "ex-trunc",
+                "method": "POST",
+                "path": "/v1/messages",
+                "headers": { "host": "api.anthropic.com" },
+                "body": "{\"model\":\"claude-sonnet-4\"}"
+            }),
+        ))
+        .unwrap();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_100,
+            "http_parser".to_string(),
+            50,
+            "agent".to_string(),
+            json!({
+                "tid": 7,
+                "message_type": "response",
+                "http_exchange_id": "ex-trunc",
+                "status_code": 200,
+                "body_truncated": true,
+                "completion_reason": "truncated",
+                "body": "{\"id\":\"msg_1\""
+            }),
+        ))
+        .unwrap();
+
+        view.ingest_event(&Event::new_with_timestamp(
+            2_000,
+            "http_parser".to_string(),
+            50,
+            "agent".to_string(),
+            json!({
+                "tid": 7,
+                "message_type": "request",
+                "http_exchange_id": "ex-err",
+                "method": "POST",
+                "path": "/v1/messages",
+                "headers": { "host": "api.anthropic.com" },
+                "body": "{\"model\":\"claude-sonnet-4\"}"
+            }),
+        ))
+        .unwrap();
+        view.ingest_event(&Event::new_with_timestamp(
+            2_100,
+            "sse_processor".to_string(),
+            50,
+            "agent".to_string(),
+            json!({
+                "tid": 7,
+                "http_exchange_id": "ex-err",
+                "status_code": 200,
+                "completion_reason": "error",
+                "incomplete": false,
+                "text_content": "",
+                "sse_events": [{ "event": "error", "parsed_data": { "type": "error", "error": { "type": "overloaded_error" } } }]
+            }),
+        ))
+        .unwrap();
+
+        let calls = view.llm_call_rows(50);
+        let trunc_call = calls
+            .iter()
+            .find(|c| c.http_exchange_id.as_deref() == Some("ex-trunc"))
+            .unwrap();
+        assert_eq!(trunc_call.status, "partial");
+        let err_call = calls
+            .iter()
+            .find(|c| c.http_exchange_id.as_deref() == Some("ex-err"))
+            .unwrap();
+        assert_eq!(err_call.status, "error");
+
+        let audits = view.audit_rows(Some("llm"), 50);
+        assert!(audits.iter().any(|a| a.id.contains(&trunc_call.id) && a.status.as_deref() == Some("partial")));
+        assert!(audits.iter().any(|a| a.id.contains(&err_call.id) && a.status.as_deref() == Some("failure")));
+    }
+
+    #[test]
+    fn streamed_anthropic_tool_uses_reconstructed_content_block_input() {
+        let mut view = MaterializedView::new();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_000,
+            "http_parser".to_string(),
+            77,
+            "claude".to_string(),
+            json!({
+                "tid": 7,
+                "message_type": "request",
+                "http_exchange_id": "ex-todo",
+                "method": "POST",
+                "path": "/v1/messages",
+                "headers": { "host": "api.anthropic.com" },
+                "body": "{\"model\":\"claude-sonnet-4\"}"
+            }),
+        ))
+        .unwrap();
+        let json_content = json!({
+            "content_blocks": [{
+                "index": 0,
+                "type": "tool_use",
+                "id": "toolu_plan_1",
+                "name": "TodoWrite",
+                "partial_json": "{\"todos\":[{\"content\":\"ship\",\"status\":\"in_progress\"}]}",
+                "input": { "todos": [{ "content": "ship", "status": "in_progress" }] },
+                "complete": true
+            }]
+        })
+        .to_string();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_200,
+            "sse_processor".to_string(),
+            77,
+            "claude".to_string(),
+            json!({
+                "tid": 7,
+                "http_exchange_id": "ex-todo",
+                "status_code": 200,
+                "completion_reason": "done",
+                "incomplete": false,
+                "json_content": json_content,
+                "sse_events": [{
+                    "event": "content_block_start",
+                    "parsed_data": {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "toolu_plan_1",
+                            "name": "TodoWrite",
+                            "input": {}
+                        }
+                    }
+                }]
+            }),
+        ))
+        .unwrap();
+
+        let snap = view.export_snapshot(crate::model::SnapshotOptions { audit_limit: 50 });
+        assert_eq!(snap.tool_calls.len(), 1);
+        let tool = &snap.tool_calls[0];
+        assert_eq!(tool.tool_name.as_deref(), Some("TodoWrite"));
+        assert_eq!(tool.input["todos"][0]["content"], "ship");
+        assert_eq!(tool.input["todos"][0]["status"], "in_progress");
+    }
+
+    #[test]
+    fn mcp_stdio_distinguishes_numeric_and_string_rpc_ids() {
+        let mut view = MaterializedView::new();
+        let make = |ts: u64, dir: &str, payload: Value| {
+            let mut ev = mcp_stdio_rpc(ts, 42, dir, payload);
+            // Match mcp_stdio::stringify_rpc_id, which formats both 1 and "1" as "1".
+            ev.data["rpc_id"] = json!("1");
+            ev
+        };
+        // Concurrent request with numeric id 1 and string id "1" on the same PID/FD.
+        view.ingest_event(&make(
+            1_000,
+            "READ",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "num_tool", "arguments": {}}}),
+        ))
+        .unwrap();
+        view.ingest_event(&make(
+            1_005,
+            "READ",
+            json!({"jsonrpc": "2.0", "id": "1", "method": "tools/call", "params": {"name": "str_tool", "arguments": {}}}),
+        ))
+        .unwrap();
+        // Answer string "1" first, then numeric 1.
+        view.ingest_event(&make(
+            1_015,
+            "WRITE",
+            json!({"jsonrpc": "2.0", "id": "1", "result": {"content": "str-reply"}}),
+        ))
+        .unwrap();
+        view.ingest_event(&make(
+            1_020,
+            "WRITE",
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"content": "num-reply"}}),
+        ))
+        .unwrap();
+
+        let rows = tool_rows(&view);
+        assert_eq!(rows.len(), 2);
+        let num_row = rows.iter().find(|r| r.tool_name.as_deref() == Some("num_tool")).unwrap();
+        let str_row = rows.iter().find(|r| r.tool_name.as_deref() == Some("str_tool")).unwrap();
+        assert_eq!(num_row.output["content"], "num-reply");
+        assert_eq!(str_row.output["content"], "str-reply");
+        assert_eq!(num_row.tool_call_id.as_deref(), Some("1"));
+        assert_eq!(str_row.tool_call_id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn stdio_mcp_correlates_mixed_typed_and_untyped_ids_and_ignores_null_id() {
+        let mut view = MaterializedView::new();
+        // Typed numeric request id = 7
+        view.ingest_event(&Event::new_with_timestamp(
+            1_000,
+            "stdio".to_string(),
+            500,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "READ",
+                "fd": 0,
+                "rpc_kind": "request",
+                "rpc_id": "7",
+                "rpc_method": "tools/call",
+                "rpc_payload": {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "legacy_match", "arguments": {}}}
+            }),
+        ))
+        .unwrap();
+        // Legacy response without payload.id, only stringified rpc_id = "7"
+        view.ingest_event(&Event::new_with_timestamp(
+            1_010,
+            "stdio".to_string(),
+            500,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "WRITE",
+                "fd": 1,
+                "rpc_kind": "response",
+                "rpc_id": "7",
+                "rpc_payload": {"jsonrpc": "2.0", "result": {"ok": true}}
+            }),
+        ))
+        .unwrap();
+        // Explicit JSON id: null must NOT correlate even if rpc_id fallback is populated.
+        view.ingest_event(&Event::new_with_timestamp(
+            1_020,
+            "stdio".to_string(),
+            500,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "READ",
+                "fd": 0,
+                "rpc_kind": "request",
+                "rpc_id": "null",
+                "rpc_method": "tools/call",
+                "rpc_payload": {"jsonrpc": "2.0", "id": null, "method": "tools/call", "params": {"name": "null_id_tool", "arguments": {}}}
+            }),
+        ))
+        .unwrap();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_030,
+            "stdio".to_string(),
+            500,
+            "mcp-server".to_string(),
+            json!({
+                "direction": "WRITE",
+                "fd": 1,
+                "rpc_kind": "response",
+                "rpc_id": "null",
+                "rpc_payload": {"jsonrpc": "2.0", "id": null, "result": {"ok": true}}
+            }),
+        ))
+        .unwrap();
+
+        let rows = tool_rows(&view);
+        let matched = rows.iter().find(|r| r.tool_name.as_deref() == Some("legacy_match")).unwrap();
+        assert_eq!(matched.status.as_deref(), Some("success"));
+        assert_eq!(matched.output["ok"], true);
+        let null_row = rows.iter().find(|r| r.tool_name.as_deref() == Some("null_id_tool")).unwrap();
+        assert_eq!(null_row.status.as_deref(), Some("observed"));
+        assert!(null_row.output.is_null());
+    }
+
+    #[test]
+    fn incomplete_completion_reason_marks_partial_and_incomplete_anthropic_tool_input_stays_null() {
+        let mut view = MaterializedView::new();
+        let json_content = json!({
+            "model": "claude-test",
+            "content_blocks": [{
+                "index": 0,
+                "type": "tool_use",
+                "id": "toolu_partial",
+                "name": "TodoWrite",
+                "partial_json": "{\"todos\":[{\"content\":\"half\"}]}",
+                "input": null,
+                "complete": false
+            }]
+        })
+        .to_string();
+        let sse = Event::new_with_timestamp(
+            2_000,
+            "sse_processor".to_string(),
+            600,
+            "claude".to_string(),
+            json!({
+                "message_type": "response",
+                "host": "api.anthropic.com",
+                "status_code": 200,
+                "completion_reason": "decompression_error",
+                "json_content": json_content
+            }),
+        );
+        view.ingest_event(&sse).unwrap();
+
+        let snap = view.export_snapshot(crate::view::SnapshotOptions { audit_limit: 10 });
+        let call = view.llm_call_rows(10).into_iter().next().unwrap();
+        assert_eq!(call.status, "partial");
+        assert_eq!(snap.audit_events[0].status.as_deref(), Some("partial"));
+        let tool = tool_rows(&view).into_iter().next().unwrap();
+        assert_eq!(tool.tool_name.as_deref(), Some("TodoWrite"));
+        assert!(tool.input.is_null(), "incomplete partial_json must not be parsed as authoritative input: {:?}", tool.input);
     }
 }

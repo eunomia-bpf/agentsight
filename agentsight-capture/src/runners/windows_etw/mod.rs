@@ -684,46 +684,68 @@ impl EtwEventProcessor {
         }
     }
 
-    fn capture_json(&self, loss: EtwLossSnapshot) -> serde_json::Value {
+    fn insert_etw_loss_fields(
+        map: &mut serde_json::Map<String, serde_json::Value>,
+        loss: EtwLossSnapshot,
+    ) {
+        for (key, value) in [
+            ("queue_dropped_records", loss.application_queue_dropped_records),
+            ("network_queue_dropped_records", loss.network_queue_dropped_records),
+            ("file_queue_dropped_records", loss.file_queue_dropped_records),
+            ("callback_errors", loss.callback_errors),
+            ("stop_errors", loss.stop_errors),
+            ("etw_events_lost", loss.native_events_lost),
+            ("etw_log_buffers_lost", loss.native_log_buffers_lost),
+            ("etw_realtime_buffers_lost", loss.native_realtime_buffers_lost),
+            ("native_query_errors", loss.native_query_errors),
+        ] {
+            map.insert(key.to_string(), serde_json::json!(value));
+        }
+    }
+
+    fn common_capture_fields(
+        &self,
+        loss: EtwLossSnapshot,
+    ) -> serde_json::Map<String, serde_json::Value> {
         let tracker_stats = self.tracker.stats();
         let file_stats = self.file_correlator.stats();
-        serde_json::json!({
-            "queue_dropped_records": loss.application_queue_dropped_records,
-            "network_queue_dropped_records": loss.network_queue_dropped_records,
-            "file_queue_dropped_records": loss.file_queue_dropped_records,
-            "callback_errors": loss.callback_errors,
-            "stop_errors": loss.stop_errors,
-            "etw_events_lost": loss.native_events_lost,
-            "etw_log_buffers_lost": loss.native_log_buffers_lost,
-            "etw_realtime_buffers_lost": loss.native_realtime_buffers_lost,
-            "native_query_errors": loss.native_query_errors,
-            "pid_reuse_count": tracker_stats.pid_reuse_count,
-            "unknown_parent_count": tracker_stats.unknown_parent_count,
-            "tracker_evicted_instances": tracker_stats.evicted_instance_count,
-            "tracker_evicted_ambiguous_parents": tracker_stats.evicted_ambiguous_parent_count,
-            "tracker_evicted_members_without_exit": tracker_stats.evicted_member_instance_count,
-            "filtered_events": self.filtered_events,
-            "duplicate_events": self.duplicate_events,
-            "pending_evicted": self.pending_evicted,
-            "network_filtered_events": self.network_filtered_events,
-            "network_pending_evicted": self.network_pending_evicted,
-            "network_ambiguous_pid_dropped": self.network_ambiguous_pid_dropped,
-            "network_udp_throttled": self.udp_send_throttle.suppressed_count,
-            "network_udp_throttle_evicted_keys": self.udp_send_throttle.evicted_keys,
-            "file_filtered_events": self.file_filtered_events,
-            "file_pending_evicted": self.file_pending_evicted,
-            "file_ambiguous_pid_dropped": self.file_ambiguous_pid_dropped,
-            "file_pending_irp_evicted": file_stats.pending_irp_evicted,
-            "file_path_cache_evicted": file_stats.path_cache_evicted,
-            "file_writes_throttled": file_stats.writes_throttled,
-            "file_write_throttle_evicted_keys": file_stats.write_throttle_evicted_keys,
-            "file_filtered_probe_misses": file_stats.filtered_probe_misses,
-            "provisional_terminates_held": self.provisional_terminates.len(),
-            "provisional_terminates_capacity_dropped":
-                self.provisional_terminates.capacity_dropped,
-            "provisional_terminates_tracker_evicted":
-                self.provisional_terminates.tracker_evicted,
-        })
+        let mut map = serde_json::Map::new();
+        Self::insert_etw_loss_fields(&mut map, loss);
+        for (key, value) in [
+            ("tracker_evicted_instances", tracker_stats.evicted_instance_count),
+            ("tracker_evicted_ambiguous_parents", tracker_stats.evicted_ambiguous_parent_count),
+            ("tracker_evicted_members_without_exit", tracker_stats.evicted_member_instance_count),
+            ("pending_evicted", self.pending_evicted),
+            ("network_filtered_events", self.network_filtered_events),
+            ("network_pending_evicted", self.network_pending_evicted),
+            ("network_ambiguous_pid_dropped", self.network_ambiguous_pid_dropped),
+            ("network_udp_throttled", self.udp_send_throttle.suppressed_count),
+            ("network_udp_throttle_evicted_keys", self.udp_send_throttle.evicted_keys),
+            ("file_filtered_events", self.file_filtered_events),
+            ("file_pending_evicted", self.file_pending_evicted),
+            ("file_ambiguous_pid_dropped", self.file_ambiguous_pid_dropped),
+            ("file_pending_irp_evicted", file_stats.pending_irp_evicted),
+            ("file_path_cache_evicted", file_stats.path_cache_evicted),
+            ("file_writes_throttled", file_stats.writes_throttled),
+            ("file_write_throttle_evicted_keys", file_stats.write_throttle_evicted_keys),
+            ("file_filtered_probe_misses", file_stats.filtered_probe_misses),
+            ("provisional_terminates_held", self.provisional_terminates.len() as u64),
+            ("provisional_terminates_capacity_dropped", self.provisional_terminates.capacity_dropped),
+            ("provisional_terminates_tracker_evicted", self.provisional_terminates.tracker_evicted),
+        ] {
+            map.insert(key.to_string(), serde_json::json!(value));
+        }
+        map
+    }
+
+    fn capture_json(&self, loss: EtwLossSnapshot) -> serde_json::Value {
+        let tracker_stats = self.tracker.stats();
+        let mut map = self.common_capture_fields(loss);
+        map.insert("pid_reuse_count".to_string(), serde_json::json!(tracker_stats.pid_reuse_count));
+        map.insert("unknown_parent_count".to_string(), serde_json::json!(tracker_stats.unknown_parent_count));
+        map.insert("filtered_events".to_string(), serde_json::json!(self.filtered_events));
+        map.insert("duplicate_events".to_string(), serde_json::json!(self.duplicate_events));
+        serde_json::Value::Object(map)
     }
 
     fn process_event(
@@ -1017,27 +1039,21 @@ impl EtwEventProcessor {
             "diagnostic".to_string(),
             raw.process_id,
             "windows_etw".to_string(),
-            serde_json::json!({
-                "type": "runner_parse_error",
-                "event": "ETW_DECODE_ERROR",
-                "reason": reason,
-                "provider": provider,
-                "sequence": raw.sequence,
-                "event_id": raw.event_id,
-                "version": raw.version,
-                "opcode": raw.opcode,
-                "header_flags": raw.flags,
-                "payload_len": raw.user_data.len(),
-                "queue_dropped_records": loss.application_queue_dropped_records,
-                "network_queue_dropped_records": loss.network_queue_dropped_records,
-                "file_queue_dropped_records": loss.file_queue_dropped_records,
-                "callback_errors": loss.callback_errors,
-                "stop_errors": loss.stop_errors,
-                "etw_events_lost": loss.native_events_lost,
-                "etw_log_buffers_lost": loss.native_log_buffers_lost,
-                "etw_realtime_buffers_lost": loss.native_realtime_buffers_lost,
-                "native_query_errors": loss.native_query_errors,
-            }),
+            {
+                let mut map = serde_json::Map::new();
+                map.insert("type".to_string(), serde_json::json!("runner_parse_error"));
+                map.insert("event".to_string(), serde_json::json!("ETW_DECODE_ERROR"));
+                map.insert("reason".to_string(), serde_json::json!(reason));
+                map.insert("provider".to_string(), serde_json::json!(provider));
+                map.insert("sequence".to_string(), serde_json::json!(raw.sequence));
+                map.insert("event_id".to_string(), serde_json::json!(raw.event_id));
+                map.insert("version".to_string(), serde_json::json!(raw.version));
+                map.insert("opcode".to_string(), serde_json::json!(raw.opcode));
+                map.insert("header_flags".to_string(), serde_json::json!(raw.flags));
+                map.insert("payload_len".to_string(), serde_json::json!(raw.user_data.len()));
+                Self::insert_etw_loss_fields(&mut map, loss);
+                serde_json::Value::Object(map)
+            },
         )
     }
 
@@ -1048,62 +1064,32 @@ impl EtwEventProcessor {
         loss: EtwLossSnapshot,
     ) -> Event {
         self.last_loss = loss;
-        let tracker_stats = self.tracker.stats();
         let file_stats = self.file_correlator.stats();
         let reason = if stop_requested {
             "stop_requested"
         } else {
             consumer_stop_reason(status)
         };
+        let mut map = self.common_capture_fields(loss);
+        map.insert("type".to_string(), serde_json::json!("runner_consumer_stopped"));
+        map.insert("event".to_string(), serde_json::json!("ETW_CONSUMER_STOPPED"));
+        map.insert("reason".to_string(), serde_json::json!(reason));
+        map.insert("status_code".to_string(), serde_json::json!(status));
+        map.insert("stop_requested".to_string(), serde_json::json!(stop_requested));
+        map.insert("queued_records_drained".to_string(), serde_json::json!(self.queued_records_drained));
+        map.insert(
+            "pending_records".to_string(),
+            serde_json::json!(self.pending_events.len() + self.provisional_terminates.len()),
+        );
+        map.insert("pending_network_records".to_string(), serde_json::json!(self.pending_network_events.len()));
+        map.insert("pending_file_records".to_string(), serde_json::json!(self.pending_file_events.len()));
+        map.insert("pending_file_irps".to_string(), serde_json::json!(file_stats.pending_irps));
         Event::new_with_timestamp(
             current_unix_millis(),
             "diagnostic".to_string(),
             self.tracker.root_pid(),
             "windows_etw".to_string(),
-            serde_json::json!({
-                "type": "runner_consumer_stopped",
-                "event": "ETW_CONSUMER_STOPPED",
-                "reason": reason,
-                "status_code": status,
-                "stop_requested": stop_requested,
-                "queued_records_drained": self.queued_records_drained,
-                "pending_records": self.pending_events.len() + self.provisional_terminates.len(),
-                "pending_network_records": self.pending_network_events.len(),
-                "pending_file_records": self.pending_file_events.len(),
-                "pending_file_irps": file_stats.pending_irps,
-                "pending_evicted": self.pending_evicted,
-                "network_filtered_events": self.network_filtered_events,
-                "network_pending_evicted": self.network_pending_evicted,
-                "network_ambiguous_pid_dropped": self.network_ambiguous_pid_dropped,
-                "network_udp_throttled": self.udp_send_throttle.suppressed_count,
-                "network_udp_throttle_evicted_keys": self.udp_send_throttle.evicted_keys,
-                "file_filtered_events": self.file_filtered_events,
-                "file_pending_evicted": self.file_pending_evicted,
-                "file_ambiguous_pid_dropped": self.file_ambiguous_pid_dropped,
-                "file_pending_irp_evicted": file_stats.pending_irp_evicted,
-                "file_path_cache_evicted": file_stats.path_cache_evicted,
-                "file_writes_throttled": file_stats.writes_throttled,
-                "file_write_throttle_evicted_keys": file_stats.write_throttle_evicted_keys,
-                "file_filtered_probe_misses": file_stats.filtered_probe_misses,
-                "provisional_terminates_held": self.provisional_terminates.len(),
-                "provisional_terminates_capacity_dropped":
-                    self.provisional_terminates.capacity_dropped,
-                "provisional_terminates_tracker_evicted":
-                    self.provisional_terminates.tracker_evicted,
-                "tracker_evicted_instances": tracker_stats.evicted_instance_count,
-                "tracker_evicted_ambiguous_parents": tracker_stats.evicted_ambiguous_parent_count,
-                "tracker_evicted_members_without_exit":
-                    tracker_stats.evicted_member_instance_count,
-                "queue_dropped_records": loss.application_queue_dropped_records,
-                "network_queue_dropped_records": loss.network_queue_dropped_records,
-                "file_queue_dropped_records": loss.file_queue_dropped_records,
-                "callback_errors": loss.callback_errors,
-                "stop_errors": loss.stop_errors,
-                "etw_events_lost": loss.native_events_lost,
-                "etw_log_buffers_lost": loss.native_log_buffers_lost,
-                "etw_realtime_buffers_lost": loss.native_realtime_buffers_lost,
-                "native_query_errors": loss.native_query_errors,
-            }),
+            serde_json::Value::Object(map),
         )
     }
 }

@@ -10,7 +10,7 @@ use super::network::{
     EtwNetworkProvider, TCPIP_PROVIDER_GUID, UDPIP_PROVIDER_GUID, should_capture_in_callback,
 };
 use super::payload::event_pointer_size;
-use std::collections::{HashSet, VecDeque};
+use crate::runners::bounded_map::BoundedOrderMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,38 +68,28 @@ pub(super) struct RawEtwEvent {
 
 #[derive(Debug)]
 struct CallbackFileIrpFilter {
-    capacity: usize,
-    active: HashSet<u64>,
-    order: VecDeque<u64>,
+    tracked: BoundedOrderMap<u64, ()>,
 }
 
 impl CallbackFileIrpFilter {
     fn new(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
-            active: HashSet::new(),
-            order: VecDeque::new(),
+            tracked: BoundedOrderMap::new(capacity),
         }
     }
 
     fn record_active_irp(&mut self, irp_ptr: u64) {
-        if irp_ptr == 0 || !self.active.insert(irp_ptr) {
+        if irp_ptr == 0 || self.tracked.contains_key(&irp_ptr) {
             return;
         }
-        while self.active.len() > self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.active.remove(&oldest);
-        }
-        self.order.push_back(irp_ptr);
+        self.tracked.insert_or_update(irp_ptr, ());
     }
 
     fn take_active_irp(&mut self, irp_ptr: u64) -> bool {
         if irp_ptr == 0 {
             return false;
         }
-        self.active.remove(&irp_ptr)
+        self.tracked.remove(&irp_ptr).is_some()
     }
 }
 
@@ -922,7 +912,7 @@ mod tests {
         filter.record_active_irp(0x10);
         filter.record_active_irp(0x10); // duplicate does not consume extra slot
         filter.record_active_irp(0x20);
-        assert_eq!(filter.order.len(), 2);
+        assert_eq!(filter.tracked.queue_len(), 2);
 
         // Recording 0x30 evicts the oldest active IRP (0x10).
         filter.record_active_irp(0x30);
@@ -930,6 +920,18 @@ mod tests {
         assert!(filter.take_active_irp(0x20));
         assert!(!filter.take_active_irp(0x20));
         assert!(filter.take_active_irp(0x30));
+
+        // Reusing an IRP pointer after completion must not let a stale queue
+        // entry evict the newer live IRP, and repeated cycles stay bounded.
+        let mut reuse_filter = CallbackFileIrpFilter::new(2);
+        reuse_filter.record_active_irp(0xA);
+        assert!(reuse_filter.take_active_irp(0xA));
+        reuse_filter.record_active_irp(0xB);
+        reuse_filter.record_active_irp(0xA);
+        reuse_filter.record_active_irp(0xC);
+        assert!(!reuse_filter.take_active_irp(0xB));
+        assert!(reuse_filter.take_active_irp(0xA));
+        assert!(reuse_filter.take_active_irp(0xC));
     }
 
     #[tokio::test]

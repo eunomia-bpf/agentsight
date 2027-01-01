@@ -19,6 +19,8 @@ pub trait Runner: Send + Sync {
 }
 
 pub mod agent;
+#[cfg(any(test, windows))]
+pub(crate) mod bounded_map;
 pub mod common;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;

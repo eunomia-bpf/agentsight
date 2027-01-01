@@ -884,7 +884,7 @@ void print_event(struct probe_SSL_data_t *event, const char *evt) {
 	printf("\"capture_seq\":%llu,", ++capture_seq);
 	printf("\"comm\":\"%s\",", event->comm);
 	printf("\"pid\":%d,", event->pid);
-	printf("\"len\":%d,", event->len);
+	printf("\"len\":%u,", event->len);
 	printf("\"buf_size\":%u,", event->buf_size);
 
 	// Always include extra fields (UID, TID)
@@ -916,7 +916,7 @@ void print_event(struct probe_SSL_data_t *event, const char *evt) {
 
 		// Add truncated info if data was truncated
 		if (buf_size < event->len) {
-			printf("\"truncated\":true,\"bytes_lost\":%d", event->len - buf_size);
+			printf("\"truncated\":true,\"bytes_lost\":%u", event->len - buf_size);
 		} else {
 			printf("\"truncated\":false");
 		}

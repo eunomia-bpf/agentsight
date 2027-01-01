@@ -59,33 +59,112 @@ const LIVE_CAPTURE_TRACE_TOKEN: &str = "ebpf";
 #[cfg(target_os = "windows")]
 const ETW_CAPTURE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Default)]
+struct EtwLossCounters {
+    queue_dropped_records: u64,
+    callback_errors: u64,
+    stop_errors: u64,
+    native_events_lost: u64,
+    native_log_buffers_lost: u64,
+    native_realtime_buffers_lost: u64,
+    native_query_errors: u64,
+    pending_records_evicted: u64,
+    network_queue_dropped_records: u64,
+    network_pending_evicted: u64,
+    network_ambiguous_pid_dropped: u64,
+    file_queue_dropped_records: u64,
+    file_pending_evicted: u64,
+    file_ambiguous_pid_dropped: u64,
+    file_pending_irp_evicted: u64,
+    file_path_cache_evicted: u64,
+    provisional_capacity_dropped: u64,
+    provisional_tracker_evicted: u64,
+    tracker_instances_evicted: u64,
+    tracker_ambiguous_parents_evicted: u64,
+    tracker_members_evicted_without_exit: u64,
+}
+
+impl EtwLossCounters {
+    fn observe(&mut self, data: &serde_json::Value) {
+        let read = |name: &str| {
+            data.get("capture")
+                .and_then(|capture| capture.get(name))
+                .or_else(|| data.get(name))
+                .and_then(serde_json::Value::as_u64)
+        };
+        for (key, slot) in [
+            ("queue_dropped_records", &mut self.queue_dropped_records),
+            ("callback_errors", &mut self.callback_errors),
+            ("stop_errors", &mut self.stop_errors),
+            ("etw_events_lost", &mut self.native_events_lost),
+            ("etw_log_buffers_lost", &mut self.native_log_buffers_lost),
+            ("etw_realtime_buffers_lost", &mut self.native_realtime_buffers_lost),
+            ("native_query_errors", &mut self.native_query_errors),
+            ("pending_evicted", &mut self.pending_records_evicted),
+            ("network_queue_dropped_records", &mut self.network_queue_dropped_records),
+            ("network_pending_evicted", &mut self.network_pending_evicted),
+            ("network_ambiguous_pid_dropped", &mut self.network_ambiguous_pid_dropped),
+            ("file_queue_dropped_records", &mut self.file_queue_dropped_records),
+            ("file_pending_evicted", &mut self.file_pending_evicted),
+            ("file_ambiguous_pid_dropped", &mut self.file_ambiguous_pid_dropped),
+            ("file_pending_irp_evicted", &mut self.file_pending_irp_evicted),
+            ("file_path_cache_evicted", &mut self.file_path_cache_evicted),
+            ("provisional_terminates_capacity_dropped", &mut self.provisional_capacity_dropped),
+            ("provisional_terminates_tracker_evicted", &mut self.provisional_tracker_evicted),
+            ("tracker_evicted_instances", &mut self.tracker_instances_evicted),
+            ("tracker_evicted_ambiguous_parents", &mut self.tracker_ambiguous_parents_evicted),
+            ("tracker_evicted_members_without_exit", &mut self.tracker_members_evicted_without_exit),
+        ] {
+            if let Some(value) = read(key) {
+                *slot = (*slot).max(value);
+            }
+        }
+    }
+
+    fn format_note(&self) -> String {
+        let mut losses = Vec::new();
+        for (label, value) in [
+            ("queue drops", self.queue_dropped_records),
+            ("callback errors", self.callback_errors),
+            ("stop errors", self.stop_errors),
+            ("ETW events lost", self.native_events_lost),
+            ("ETW log buffers lost", self.native_log_buffers_lost),
+            ("ETW realtime buffers lost", self.native_realtime_buffers_lost),
+            ("native query errors", self.native_query_errors),
+            ("pending records evicted", self.pending_records_evicted),
+            ("network queue drops", self.network_queue_dropped_records),
+            ("network pending records evicted", self.network_pending_evicted),
+            ("network ambiguous PID drops", self.network_ambiguous_pid_dropped),
+            ("file queue drops", self.file_queue_dropped_records),
+            ("file pending records evicted", self.file_pending_evicted),
+            ("file ambiguous PID drops", self.file_ambiguous_pid_dropped),
+            ("file pending IRPs evicted", self.file_pending_irp_evicted),
+            ("file path cache evicted", self.file_path_cache_evicted),
+            ("provisional exit capacity drops", self.provisional_capacity_dropped),
+            ("provisional exits evicted with tracker state", self.provisional_tracker_evicted),
+            ("tracker instances evicted", self.tracker_instances_evicted),
+            ("tracker ambiguous parents evicted", self.tracker_ambiguous_parents_evicted),
+            ("tracker members evicted without exit", self.tracker_members_evicted_without_exit),
+        ] {
+            if value > 0 {
+                losses.push(format!("{label}: {value}"));
+            }
+        }
+        if losses.is_empty() {
+            String::new()
+        } else {
+            format!("; observed capture loss or errors ({})", losses.join(", "))
+        }
+    }
+}
+
 struct LiveCaptureState {
     view: MaterializedView,
     parse_errors: u64,
     diagnostic_count: u64,
     etw_decode_errors: u64,
     etw_records_drained: u64,
-    etw_queue_dropped_records: u64,
-    etw_callback_errors: u64,
-    etw_stop_errors: u64,
-    etw_native_events_lost: u64,
-    etw_native_log_buffers_lost: u64,
-    etw_native_realtime_buffers_lost: u64,
-    etw_native_query_errors: u64,
-    etw_pending_records_evicted: u64,
-    etw_network_queue_dropped_records: u64,
-    etw_network_pending_evicted: u64,
-    etw_network_ambiguous_pid_dropped: u64,
-    etw_file_queue_dropped_records: u64,
-    etw_file_pending_evicted: u64,
-    etw_file_ambiguous_pid_dropped: u64,
-    etw_file_pending_irp_evicted: u64,
-    etw_file_path_cache_evicted: u64,
-    etw_provisional_capacity_dropped: u64,
-    etw_provisional_tracker_evicted: u64,
-    etw_tracker_instances_evicted: u64,
-    etw_tracker_ambiguous_parents_evicted: u64,
-    etw_tracker_members_evicted_without_exit: u64,
+    etw_losses: EtwLossCounters,
     consumer_stopped: bool,
     consumer_status: Option<String>,
     consumer_stop_count: u64,
@@ -106,27 +185,7 @@ impl Default for LiveCaptureState {
             diagnostic_count: 0,
             etw_decode_errors: 0,
             etw_records_drained: 0,
-            etw_queue_dropped_records: 0,
-            etw_callback_errors: 0,
-            etw_stop_errors: 0,
-            etw_native_events_lost: 0,
-            etw_native_log_buffers_lost: 0,
-            etw_native_realtime_buffers_lost: 0,
-            etw_native_query_errors: 0,
-            etw_pending_records_evicted: 0,
-            etw_network_queue_dropped_records: 0,
-            etw_network_pending_evicted: 0,
-            etw_network_ambiguous_pid_dropped: 0,
-            etw_file_queue_dropped_records: 0,
-            etw_file_pending_evicted: 0,
-            etw_file_ambiguous_pid_dropped: 0,
-            etw_file_pending_irp_evicted: 0,
-            etw_file_path_cache_evicted: 0,
-            etw_provisional_capacity_dropped: 0,
-            etw_provisional_tracker_evicted: 0,
-            etw_tracker_instances_evicted: 0,
-            etw_tracker_ambiguous_parents_evicted: 0,
-            etw_tracker_members_evicted_without_exit: 0,
+            etw_losses: EtwLossCounters::default(),
             consumer_stopped: false,
             consumer_status: None,
             consumer_stop_count: 0,
@@ -448,6 +507,16 @@ async fn consume_live_capture_stream(
 
 fn live_capture_status_note(state: &LiveCaptureState, fallback: Option<&str>) -> Option<String> {
     let Some(root_pid) = state.root_pid else {
+        if state.consumer_stopped {
+            let source = state
+                .guest_label
+                .as_deref()
+                .unwrap_or(state.backend_label);
+            let status = state.consumer_status.as_deref().unwrap_or("stopped");
+            return Some(format!(
+                "{source} capture stopped ({status}); showing process snapshots and agent-native sessions only"
+            ));
+        }
         return fallback.map(str::to_string);
     };
     let status = state
@@ -458,7 +527,7 @@ fn live_capture_status_note(state: &LiveCaptureState, fallback: Option<&str>) ->
         } else {
             "active"
         });
-    let loss_note = etw_loss_note(state);
+    let loss_note = state.etw_losses.format_note();
     if state.consumer_stopped {
         Some(format!(
             "Windows ETW process, file, and network capture stopped for PID {root_pid} ({status}; {} decode errors, {} queued records drained{loss_note}); showing process snapshots and agent-native sessions only",
@@ -468,72 +537,6 @@ fn live_capture_status_note(state: &LiveCaptureState, fallback: Option<&str>) ->
         Some(format!(
             "Windows ETW process, file, and network capture active for PID {root_pid}; command lines are omitted{loss_note}"
         ))
-    }
-}
-
-fn etw_loss_note(state: &LiveCaptureState) -> String {
-    let mut losses = Vec::new();
-    for (label, value) in [
-        ("queue drops", state.etw_queue_dropped_records),
-        ("callback errors", state.etw_callback_errors),
-        ("stop errors", state.etw_stop_errors),
-        ("ETW events lost", state.etw_native_events_lost),
-        ("ETW log buffers lost", state.etw_native_log_buffers_lost),
-        (
-            "ETW realtime buffers lost",
-            state.etw_native_realtime_buffers_lost,
-        ),
-        ("native query errors", state.etw_native_query_errors),
-        ("pending records evicted", state.etw_pending_records_evicted),
-        (
-            "network queue drops",
-            state.etw_network_queue_dropped_records,
-        ),
-        (
-            "network pending records evicted",
-            state.etw_network_pending_evicted,
-        ),
-        (
-            "network ambiguous PID drops",
-            state.etw_network_ambiguous_pid_dropped,
-        ),
-        ("file queue drops", state.etw_file_queue_dropped_records),
-        ("file pending records evicted", state.etw_file_pending_evicted),
-        (
-            "file ambiguous PID drops",
-            state.etw_file_ambiguous_pid_dropped,
-        ),
-        ("file pending IRPs evicted", state.etw_file_pending_irp_evicted),
-        ("file path cache evicted", state.etw_file_path_cache_evicted),
-        (
-            "provisional exit capacity drops",
-            state.etw_provisional_capacity_dropped,
-        ),
-        (
-            "provisional exits evicted with tracker state",
-            state.etw_provisional_tracker_evicted,
-        ),
-        (
-            "tracker instances evicted",
-            state.etw_tracker_instances_evicted,
-        ),
-        (
-            "tracker ambiguous parents evicted",
-            state.etw_tracker_ambiguous_parents_evicted,
-        ),
-        (
-            "tracker members evicted without exit",
-            state.etw_tracker_members_evicted_without_exit,
-        ),
-    ] {
-        if value > 0 {
-            losses.push(format!("{label}: {value}"));
-        }
-    }
-    if losses.is_empty() {
-        String::new()
-    } else {
-        format!("; observed capture loss or errors ({})", losses.join(", "))
     }
 }
 
@@ -564,7 +567,14 @@ fn record_live_capture_event(state: &Arc<Mutex<LiveCaptureState>>, event: &Event
         log::warn!("live capture failed to ingest view event: {}", error);
     }
 
-    update_etw_loss_counters(&mut state, &event.data);
+    state.etw_losses.observe(&event.data);
+    if let Some(error) = crate::runners::common::runner_error_from_event(event) {
+        state.diagnostic_count += 1;
+        state.consumer_stopped = true;
+        state.consumer_stop_count += 1;
+        state.consumer_status = Some(error.to_string());
+        return;
+    }
     if event.source != "diagnostic" {
         update_root_evidence(&mut state, event);
         return;
@@ -590,82 +600,6 @@ fn record_live_capture_event(state: &Arc<Mutex<LiveCaptureState>>, event: &Event
             .get("queued_records_drained")
             .and_then(|value| value.as_u64())
             .unwrap_or(0);
-    }
-}
-
-fn update_etw_loss_counters(state: &mut LiveCaptureState, data: &serde_json::Value) {
-    let counter = |name: &str| {
-        data.get("capture")
-            .and_then(|capture| capture.get(name))
-            .or_else(|| data.get(name))
-            .and_then(serde_json::Value::as_u64)
-    };
-    if let Some(value) = counter("queue_dropped_records") {
-        state.etw_queue_dropped_records = state.etw_queue_dropped_records.max(value);
-    }
-    if let Some(value) = counter("callback_errors") {
-        state.etw_callback_errors = state.etw_callback_errors.max(value);
-    }
-    if let Some(value) = counter("stop_errors") {
-        state.etw_stop_errors = state.etw_stop_errors.max(value);
-    }
-    if let Some(value) = counter("etw_events_lost") {
-        state.etw_native_events_lost = state.etw_native_events_lost.max(value);
-    }
-    if let Some(value) = counter("etw_log_buffers_lost") {
-        state.etw_native_log_buffers_lost = state.etw_native_log_buffers_lost.max(value);
-    }
-    if let Some(value) = counter("etw_realtime_buffers_lost") {
-        state.etw_native_realtime_buffers_lost = state.etw_native_realtime_buffers_lost.max(value);
-    }
-    if let Some(value) = counter("native_query_errors") {
-        state.etw_native_query_errors = state.etw_native_query_errors.max(value);
-    }
-    if let Some(value) = counter("pending_evicted") {
-        state.etw_pending_records_evicted = state.etw_pending_records_evicted.max(value);
-    }
-    if let Some(value) = counter("network_queue_dropped_records") {
-        state.etw_network_queue_dropped_records =
-            state.etw_network_queue_dropped_records.max(value);
-    }
-    if let Some(value) = counter("network_pending_evicted") {
-        state.etw_network_pending_evicted = state.etw_network_pending_evicted.max(value);
-    }
-    if let Some(value) = counter("network_ambiguous_pid_dropped") {
-        state.etw_network_ambiguous_pid_dropped =
-            state.etw_network_ambiguous_pid_dropped.max(value);
-    }
-    if let Some(value) = counter("file_queue_dropped_records") {
-        state.etw_file_queue_dropped_records = state.etw_file_queue_dropped_records.max(value);
-    }
-    if let Some(value) = counter("file_pending_evicted") {
-        state.etw_file_pending_evicted = state.etw_file_pending_evicted.max(value);
-    }
-    if let Some(value) = counter("file_ambiguous_pid_dropped") {
-        state.etw_file_ambiguous_pid_dropped = state.etw_file_ambiguous_pid_dropped.max(value);
-    }
-    if let Some(value) = counter("file_pending_irp_evicted") {
-        state.etw_file_pending_irp_evicted = state.etw_file_pending_irp_evicted.max(value);
-    }
-    if let Some(value) = counter("file_path_cache_evicted") {
-        state.etw_file_path_cache_evicted = state.etw_file_path_cache_evicted.max(value);
-    }
-    if let Some(value) = counter("provisional_terminates_capacity_dropped") {
-        state.etw_provisional_capacity_dropped = state.etw_provisional_capacity_dropped.max(value);
-    }
-    if let Some(value) = counter("provisional_terminates_tracker_evicted") {
-        state.etw_provisional_tracker_evicted = state.etw_provisional_tracker_evicted.max(value);
-    }
-    if let Some(value) = counter("tracker_evicted_instances") {
-        state.etw_tracker_instances_evicted = state.etw_tracker_instances_evicted.max(value);
-    }
-    if let Some(value) = counter("tracker_evicted_ambiguous_parents") {
-        state.etw_tracker_ambiguous_parents_evicted =
-            state.etw_tracker_ambiguous_parents_evicted.max(value);
-    }
-    if let Some(value) = counter("tracker_evicted_members_without_exit") {
-        state.etw_tracker_members_evicted_without_exit =
-            state.etw_tracker_members_evicted_without_exit.max(value);
     }
 }
 
@@ -865,15 +799,15 @@ mod tests {
         assert_eq!(state.etw_decode_errors, 1);
         assert_eq!(state.consumer_stop_count, 1);
         assert_eq!(state.etw_records_drained, 17);
-        assert_eq!(state.etw_queue_dropped_records, 2);
-        assert_eq!(state.etw_native_events_lost, 3);
-        assert_eq!(state.etw_callback_errors, 1);
-        assert_eq!(state.etw_pending_records_evicted, 4);
-        assert_eq!(state.etw_provisional_capacity_dropped, 5);
-        assert_eq!(state.etw_provisional_tracker_evicted, 6);
-        assert_eq!(state.etw_tracker_instances_evicted, 7);
-        assert_eq!(state.etw_tracker_ambiguous_parents_evicted, 8);
-        assert_eq!(state.etw_tracker_members_evicted_without_exit, 9);
+        assert_eq!(state.etw_losses.queue_dropped_records, 2);
+        assert_eq!(state.etw_losses.native_events_lost, 3);
+        assert_eq!(state.etw_losses.callback_errors, 1);
+        assert_eq!(state.etw_losses.pending_records_evicted, 4);
+        assert_eq!(state.etw_losses.provisional_capacity_dropped, 5);
+        assert_eq!(state.etw_losses.provisional_tracker_evicted, 6);
+        assert_eq!(state.etw_losses.tracker_instances_evicted, 7);
+        assert_eq!(state.etw_losses.tracker_ambiguous_parents_evicted, 8);
+        assert_eq!(state.etw_losses.tracker_members_evicted_without_exit, 9);
         assert!(state.consumer_stopped);
         assert_eq!(
             state.consumer_status.as_deref(),
@@ -952,14 +886,14 @@ mod tests {
         }
 
         let state = state.lock().unwrap();
-        assert_eq!(state.etw_queue_dropped_records, 5);
-        assert_eq!(state.etw_native_events_lost, 8);
-        assert_eq!(state.etw_pending_records_evicted, 4);
-        assert_eq!(state.etw_provisional_capacity_dropped, 5);
-        assert_eq!(state.etw_provisional_tracker_evicted, 6);
-        assert_eq!(state.etw_tracker_instances_evicted, 7);
-        assert_eq!(state.etw_tracker_ambiguous_parents_evicted, 8);
-        assert_eq!(state.etw_tracker_members_evicted_without_exit, 9);
+        assert_eq!(state.etw_losses.queue_dropped_records, 5);
+        assert_eq!(state.etw_losses.native_events_lost, 8);
+        assert_eq!(state.etw_losses.pending_records_evicted, 4);
+        assert_eq!(state.etw_losses.provisional_capacity_dropped, 5);
+        assert_eq!(state.etw_losses.provisional_tracker_evicted, 6);
+        assert_eq!(state.etw_losses.tracker_instances_evicted, 7);
+        assert_eq!(state.etw_losses.tracker_ambiguous_parents_evicted, 8);
+        assert_eq!(state.etw_losses.tracker_members_evicted_without_exit, 9);
         let note = live_capture_status_note(&state, None).unwrap();
         assert!(note.contains("queue drops: 5"));
         assert!(note.contains("ETW events lost: 8"));
@@ -1080,9 +1014,9 @@ mod tests {
         }
 
         let guard = state.lock().unwrap();
-        assert_eq!(guard.etw_network_queue_dropped_records, 4);
-        assert_eq!(guard.etw_network_pending_evicted, 3);
-        assert_eq!(guard.etw_network_ambiguous_pid_dropped, 2);
+        assert_eq!(guard.etw_losses.network_queue_dropped_records, 4);
+        assert_eq!(guard.etw_losses.network_pending_evicted, 3);
+        assert_eq!(guard.etw_losses.network_ambiguous_pid_dropped, 2);
         let note = live_capture_status_note(&guard, None).unwrap();
         assert!(note.contains("network queue drops: 4"));
         assert!(note.contains("network pending records evicted: 3"));
@@ -1142,11 +1076,11 @@ mod tests {
         }
 
         let guard = state.lock().unwrap();
-        assert_eq!(guard.etw_file_queue_dropped_records, 2);
-        assert_eq!(guard.etw_file_pending_evicted, 2);
-        assert_eq!(guard.etw_file_pending_irp_evicted, 3);
-        assert_eq!(guard.etw_file_path_cache_evicted, 4);
-        assert_eq!(guard.etw_file_ambiguous_pid_dropped, 5);
+        assert_eq!(guard.etw_losses.file_queue_dropped_records, 2);
+        assert_eq!(guard.etw_losses.file_pending_evicted, 2);
+        assert_eq!(guard.etw_losses.file_pending_irp_evicted, 3);
+        assert_eq!(guard.etw_losses.file_path_cache_evicted, 4);
+        assert_eq!(guard.etw_losses.file_ambiguous_pid_dropped, 5);
         let note = live_capture_status_note(&guard, None).unwrap();
         assert!(note.contains("file queue drops: 2"));
         assert!(note.contains("file pending records evicted: 2"));
@@ -1160,5 +1094,29 @@ mod tests {
         let counters = crate::model::AuditCounters::by_pid(&snap.audit_events);
         assert_eq!(counters[&4301].file_events, 4);
         assert_eq!(counters[&4301].file_failures, 1);
+    }
+
+    #[test]
+    fn lima_runner_error_updates_live_capture_status_note() {
+        let state = Arc::new(Mutex::new(LiveCaptureState {
+            guest_label: Some("Lima VM default".to_string()),
+            ..LiveCaptureState::default()
+        }));
+        let err_event = Event::new_with_timestamp(
+            100,
+            "process".to_string(),
+            0,
+            "lima".to_string(),
+            serde_json::json!({
+                "type": "runner_error",
+                "runner": "lima",
+                "message": "lima exited with status 1"
+            }),
+        );
+        record_live_capture_event(&state, &err_event);
+        let guard = state.lock().unwrap();
+        let note = live_capture_status_note(&guard, Some("running in Lima VM default")).unwrap();
+        assert!(note.contains("Lima VM default capture stopped"), "{note}");
+        assert!(note.contains("lima exited with status 1"), "{note}");
     }
 }

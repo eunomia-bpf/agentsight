@@ -164,8 +164,13 @@ static __always_inline void dns_parse_question(struct dns_scratch *s, u32 captur
 		pos = avail;
 	if (pos > DNS_QNAME_CAP)
 		pos = DNS_QNAME_CAP;
-	if (pos > 0 && pos <= DNS_QNAME_CAP)
-		bpf_probe_read_kernel(key->qname, pos, pkt + DNS_HDR_LEN);
+	u64 copy_len = pos;
+	barrier_var(copy_len);
+	copy_len &= 0x1ff;
+	if (copy_len > DNS_QNAME_CAP)
+		copy_len = DNS_QNAME_CAP;
+	if (copy_len > 0)
+		bpf_probe_read_kernel(key->qname, (u32)copy_len, pkt + DNS_HDR_LEN);
 	key->qname_len = pos;
 }
 

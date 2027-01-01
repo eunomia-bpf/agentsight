@@ -128,6 +128,7 @@ struct SpanInput {
     correlation_status: Option<String>,
     correlation_version: Option<u16>,
     completion_reason: Option<String>,
+    call_status: Option<String>,
     confidence: Option<f32>,
     /// Opt-in: the request messages, captured only when content capture is on.
     input_messages: Option<String>,
@@ -975,11 +976,27 @@ fn build_otlp_payload(
         }
     }
 
-    // HTTP error status -> span ERROR.
+    // HTTP error status or failed/incomplete call outcome -> span ERROR.
     if let Some(code) = status_code {
         attributes.push(attr_int("http.response.status_code", code as i64));
         if code >= 400 {
             span_status = json!({ "code": 2, "message": format!("HTTP {}", code) });
+        }
+    }
+    if span_status["code"] != 2 {
+        match req.call_status.as_deref() {
+            Some("error") => {
+                let message = req.completion_reason.as_deref().unwrap_or("provider error");
+                span_status = json!({ "code": 2, "message": message });
+            }
+            Some("partial") => {
+                let message = match req.completion_reason.as_deref() {
+                    Some("done") | None => "incomplete response",
+                    Some(reason) => reason,
+                };
+                span_status = json!({ "code": 2, "message": message });
+            }
+            _ => {}
         }
     }
 
@@ -1052,6 +1069,7 @@ impl SpanInput {
             correlation_status: call.correlation_status.clone(),
             correlation_version: call.correlation_version,
             completion_reason: call.completion_reason.clone(),
+            call_status: Some(call.status.clone()),
             confidence: call.confidence,
             input_messages: capture_content
                 .then(|| {
@@ -2261,5 +2279,34 @@ mod tests {
             attr(&plans[0]["attributes"], "agentsight.session.id").unwrap()["stringValue"],
             "s0"
         );
+    }
+
+    #[test]
+    fn otel_chat_span_marks_http_200_provider_error_and_partial_as_error() {
+        for (status, reason, expected) in [
+            ("error", "error", "error"),
+            ("partial", "truncated", "truncated"),
+            ("partial", "done", "incomplete response"),
+        ] {
+            let mut call = agent_call(&format!("llm-{status}-{reason}"), None, 42, "claude", 1000);
+            call.status = status.to_string();
+            call.status_code = Some(200);
+            call.completion_reason = Some(reason.to_string());
+            let input = SpanInput::from_call(&call, false, RedactionMode::Preview);
+            let payload = build_otlp_payload(
+                "agentsight",
+                "0123456789abcdef0123456789abcdef",
+                "0123456789abcdef",
+                &input,
+                1_500_000_000,
+                call.status_code,
+                Some(&call.response),
+                false,
+                RedactionMode::Preview,
+            );
+            let span = &payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+            assert_eq!(span["status"]["code"], 2, "status={status} reason={reason}");
+            assert_eq!(span["status"]["message"], expected);
+        }
     }
 }

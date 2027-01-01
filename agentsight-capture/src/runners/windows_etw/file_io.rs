@@ -4,7 +4,7 @@
 //! Schema-driven decoder, NT-device path translator, and IRP correlator for
 //! classic Windows ETW `FileIo` kernel events.
 
-use std::collections::{HashMap, VecDeque};
+use crate::runners::bounded_map::BoundedOrderMap;
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDriveStringsW, QueryDosDeviceW};
 
 /// Classic ETW `FileIo` kernel provider GUID (`{90cbdc39-4a3e-11d1-84f4-0000f80464e3}`).
@@ -759,18 +759,14 @@ struct PendingFileIrp {
 
 #[derive(Debug)]
 struct FilePathTable {
-    capacity: usize,
-    entries: HashMap<u64, String>,
-    order: VecDeque<u64>,
+    entries: BoundedOrderMap<u64, String>,
     evicted: u64,
 }
 
 impl FilePathTable {
     fn new(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            entries: BoundedOrderMap::new(capacity),
             evicted: 0,
         }
     }
@@ -779,20 +775,9 @@ impl FilePathTable {
         if key == 0 || path.is_empty() {
             return;
         }
-        if let Some(existing) = self.entries.get_mut(&key) {
-            *existing = path;
-            return;
+        if self.entries.insert_or_update(key, path).is_some() {
+            self.evicted = self.evicted.saturating_add(1);
         }
-        while self.entries.len() >= self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if self.entries.remove(&oldest).is_some() {
-                self.evicted = self.evicted.saturating_add(1);
-            }
-        }
-        self.entries.insert(key, path);
-        self.order.push_back(key);
     }
 
     fn lookup(&self, file_object: u64, file_key: u64) -> Option<String> {
@@ -818,9 +803,7 @@ impl FilePathTable {
 
 #[derive(Debug)]
 struct PendingIrpTable {
-    capacity: usize,
-    entries: HashMap<u64, PendingFileIrp>,
-    order: VecDeque<u64>,
+    entries: BoundedOrderMap<u64, PendingFileIrp>,
     evicted: u64,
 }
 
@@ -840,9 +823,7 @@ fn is_path_enrichment_of(existing: &PendingFileIrp, incoming: &PendingFileIrp) -
 impl PendingIrpTable {
     fn new(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            entries: BoundedOrderMap::new(capacity),
             evicted: 0,
         }
     }
@@ -864,23 +845,10 @@ impl PendingIrpTable {
             }
             return orphaned;
         }
-        if let Some(previous) = self.entries.insert(irp_ptr, irp) {
+        if let Some(evicted) = self.entries.insert_replacing(irp_ptr, irp) {
             self.evicted = self.evicted.saturating_add(1);
-            orphaned.push(previous);
-            return orphaned;
+            orphaned.push(evicted);
         }
-        while self.entries.len() > self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if oldest != irp_ptr
-                && let Some(removed) = self.entries.remove(&oldest)
-            {
-                self.evicted = self.evicted.saturating_add(1);
-                orphaned.push(removed);
-            }
-        }
-        self.order.push_back(irp_ptr);
         orphaned
     }
 
@@ -889,10 +857,7 @@ impl PendingIrpTable {
     }
 
     fn take_sorted(&mut self) -> Vec<PendingFileIrp> {
-        self.order.clear();
-        let mut items = std::mem::take(&mut self.entries)
-            .into_values()
-            .collect::<Vec<_>>();
+        let mut items = self.entries.drain_values();
         items.sort_by_key(|item| item.sequence);
         items
     }
@@ -911,9 +876,7 @@ struct PendingOpEnd {
 #[derive(Debug)]
 struct FileWriteThrottle {
     window_ms: u64,
-    capacity: usize,
-    last_emitted_ms: HashMap<(u64, String), u64>,
-    order: VecDeque<(u64, String)>,
+    last_emitted_ms: BoundedOrderMap<(u64, String), u64>,
     suppressed_count: u64,
     evicted_keys: u64,
 }
@@ -922,9 +885,7 @@ impl FileWriteThrottle {
     fn new(window_ms: u64, capacity: usize) -> Self {
         Self {
             window_ms,
-            capacity: capacity.max(1),
-            last_emitted_ms: HashMap::new(),
-            order: VecDeque::new(),
+            last_emitted_ms: BoundedOrderMap::new(capacity),
             suppressed_count: 0,
             evicted_keys: 0,
         }
@@ -940,16 +901,13 @@ impl FileWriteThrottle {
             *prev_ms = (*prev_ms).max(timestamp_ms);
             return true;
         }
-        while self.last_emitted_ms.len() >= self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if self.last_emitted_ms.remove(&oldest).is_some() {
-                self.evicted_keys = self.evicted_keys.saturating_add(1);
-            }
+        if self
+            .last_emitted_ms
+            .insert_or_update(key, timestamp_ms)
+            .is_some()
+        {
+            self.evicted_keys = self.evicted_keys.saturating_add(1);
         }
-        self.last_emitted_ms.insert(key.clone(), timestamp_ms);
-        self.order.push_back(key);
         true
     }
 }
@@ -969,8 +927,7 @@ pub(super) struct FileIoCorrelator {
     mapper: NtDevicePathMapper,
     path_table: FilePathTable,
     pending_irps: PendingIrpTable,
-    pending_op_ends: HashMap<u64, PendingOpEnd>,
-    pending_op_end_order: VecDeque<u64>,
+    pending_op_ends: BoundedOrderMap<u64, PendingOpEnd>,
     write_throttle: FileWriteThrottle,
     filtered_probe_misses: u64,
 }
@@ -1003,7 +960,7 @@ impl FileIoCorrelator {
         mapper: NtDevicePathMapper,
         path_capacity: usize,
         irp_capacity: usize,
-        _op_end_capacity: usize,
+        op_end_capacity: usize,
         write_window_ms: u64,
         write_key_capacity: usize,
     ) -> Self {
@@ -1011,8 +968,7 @@ impl FileIoCorrelator {
             mapper,
             path_table: FilePathTable::new(path_capacity),
             pending_irps: PendingIrpTable::new(irp_capacity),
-            pending_op_ends: HashMap::new(),
-            pending_op_end_order: VecDeque::new(),
+            pending_op_ends: BoundedOrderMap::new(op_end_capacity),
             write_throttle: FileWriteThrottle::new(write_window_ms, write_key_capacity),
             filtered_probe_misses: 0,
         }
@@ -1069,22 +1025,14 @@ impl FileIoCorrelator {
                 .collect();
         }
         if stash_if_unmatched && irp_ptr != 0 {
-            if !self.pending_op_ends.contains_key(&irp_ptr)
-                && self.pending_op_ends.len() >= MAX_PENDING_OP_ENDS
-                && let Some(oldest) = self.pending_op_end_order.pop_front()
-            {
-                self.pending_op_ends.remove(&oldest);
-            }
             self.pending_op_ends
-                .insert(irp_ptr, PendingOpEnd { extra_info, nt_status });
-            self.pending_op_end_order.push_back(irp_ptr);
+                .insert_replacing(irp_ptr, PendingOpEnd { extra_info, nt_status });
         }
         Vec::new()
     }
 
     pub(super) fn clear_stashed_op_ends(&mut self) {
         self.pending_op_ends.clear();
-        self.pending_op_end_order.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
