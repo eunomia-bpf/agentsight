@@ -43,12 +43,18 @@ fn transfer_chunk(payload: &[u8]) -> Vec<u8> {
 }
 
 async fn pipeline(input: Vec<Event>) -> Vec<Event> {
+    pipeline_with_correlation_v2(input, true).await
+}
+
+async fn pipeline_with_correlation_v2(input: Vec<Event>, enabled: bool) -> Vec<Event> {
     let parsed = HTTPParser::new()
+        .with_correlation_v2(enabled)
         .process(Box::pin(stream::iter(input)))
         .await
         .unwrap();
     let decompressed = HTTPDecompressor::new().process(parsed).await.unwrap();
     SSEProcessor::new()
+        .with_correlation_v2(enabled)
         .defer_transport_to_http()
         .process(decompressed)
         .await
@@ -113,6 +119,91 @@ async fn http1_interleaved_sse_retains_utf8_usage_and_capture_provenance() {
         |call| call.status == "complete" && call.correlation_status.as_deref() == Some("exact")
     ));
     assert_eq!(calls.iter().map(|call| call.total_tokens).sum::<i64>(), 5);
+}
+
+#[tokio::test]
+async fn rollback_switch_matches_identity_captures_as_legacy_evidence() {
+    let body = delta("r", "rolled back");
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend(body);
+    let input = || vec![request(1, "0xa"), ssl(2, "0xa", "READ", &response)];
+    let without_identity = || {
+        input()
+            .into_iter()
+            .map(|mut event| {
+                event
+                    .data
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("transport_handle");
+                event
+            })
+            .collect::<Vec<_>>()
+    };
+    let summary = |output: &[Event]| {
+        output
+            .iter()
+            .map(|event| {
+                (
+                    event.source.clone(),
+                    event.data["correlation_method"].clone(),
+                    event.data["correlation_version"].clone(),
+                    event.data["text_content"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let exact = pipeline_with_correlation_v2(input(), true).await;
+    assert!(
+        exact
+            .iter()
+            .any(|event| event.data["correlation_method"] == "h1_connection_fifo")
+    );
+
+    // With the switch off, a capture that carries transport identity takes
+    // exactly the path of a capture without it (rustls, pre-#210 traces).
+    let rolled_back = pipeline_with_correlation_v2(input(), false).await;
+    let legacy = pipeline_with_correlation_v2(without_identity(), true).await;
+    assert_eq!(summary(&rolled_back), summary(&legacy));
+    assert!(
+        rolled_back
+            .iter()
+            .all(|event| event.data["correlation_version"] != 2)
+    );
+    assert!(
+        rolled_back
+            .iter()
+            .any(|event| event.data["text_content"] == "rolled back")
+    );
+
+    let rows = |output: Vec<Event>| {
+        let mut view = MaterializedView::new();
+        for event in output {
+            view.ingest_event(&event).unwrap();
+        }
+        view.llm_call_rows(10)
+            .into_iter()
+            .map(|call| {
+                (
+                    call.status,
+                    call.correlation_status,
+                    call.correlation_method,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let rolled_back_rows = rows(rolled_back);
+    assert_eq!(rolled_back_rows, rows(legacy));
+    assert!(
+        rolled_back_rows
+            .iter()
+            .all(|(_, status, _)| status.as_deref() != Some("exact"))
+    );
 }
 
 #[tokio::test]
@@ -270,7 +361,79 @@ async fn long_http1_sse_drains_body_without_hitting_the_whole_message_limit() {
 }
 
 #[tokio::test]
-async fn compressed_sse_with_content_length_is_decoded() {
+async fn one_http1_transfer_chunk_larger_than_the_buffer_is_drained_as_it_arrives() {
+    // A single 2.5 MiB transfer chunk carries a long SSE comment and then the
+    // delta. Its data, its closing CRLF and the zero chunk are split across
+    // records at awkward places, and a second exchange follows on the same
+    // connection.
+    let mut payload = vec![b'x'; 2_500_000];
+    payload[0] = b':';
+    payload.extend(b"\n\n");
+    payload.extend(delta("large", "retained"));
+    let mut body = transfer_chunk(&payload);
+    body.extend(b"0\r\n\r\n");
+    let crlf_cut = body.len() - 6;
+    let mut input = vec![
+        request(1, "0xa"),
+        ssl(2, "0xa", "READ",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"),
+    ];
+    let mut seq = 3;
+    let mut start = 0;
+    while start < crlf_cut {
+        let end = (start + 300_000).min(crlf_cut);
+        input.push(ssl(seq, "0xa", "READ", &body[start..end]));
+        start = end;
+        seq += 1;
+    }
+    input.push(ssl(seq, "0xa", "READ", &body[crlf_cut..]));
+    let next = delta("next", "two");
+    let mut raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+        next.len()
+    )
+    .into_bytes();
+    raw.extend(next);
+    input.push(request(seq + 1, "0xa"));
+    input.push(ssl(seq + 2, "0xa", "READ", &raw));
+    let output = pipeline(input).await;
+    assert_eq!(output.len(), 4, "{output:#?}");
+    assert_eq!(output[1].data["text_content"], "retained");
+    assert_eq!(output[1].data["incomplete"], false);
+    assert!(output[1].data["received_bytes"].as_u64().unwrap() > 2_500_000);
+    assert_eq!(
+        output[0].data["http_exchange_id"],
+        output[1].data["http_exchange_id"]
+    );
+    assert_eq!(output[3].data["text_content"], "two");
+    assert_eq!(
+        output[2].data["http_exchange_id"],
+        output[3].data["http_exchange_id"]
+    );
+}
+
+#[test]
+fn partial_transfer_chunk_framing_is_checked() {
+    let mut stream = start_http1_sse(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+    )
+    .unwrap()
+    .0;
+    assert_eq!(
+        drain_http1_sse(b"5\r\nab", &mut stream),
+        Ok(Some((b"ab".to_vec(), 5, false)))
+    );
+    assert_eq!(
+        drain_http1_sse(b"cde", &mut stream),
+        Ok(Some((b"cde".to_vec(), 3, false)))
+    );
+    assert_eq!(drain_http1_sse(b"\r", &mut stream), Ok(None));
+    // The chunk's data must be followed by CRLF.
+    assert_eq!(drain_http1_sse(b"XY0\r\n\r\n", &mut stream), Err(()));
+}
+
+#[tokio::test]
+async fn compressed_sse_with_content_length_is_decoded() { {
     use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());

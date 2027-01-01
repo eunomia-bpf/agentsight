@@ -4,6 +4,7 @@
 use super::{EventStream, Runner, RunnerError};
 use crate::analyzers::Analyzer;
 use crate::event::Event;
+use crate::shutdown;
 use async_trait::async_trait;
 use futures::stream::{Stream, StreamExt};
 use log::debug;
@@ -40,6 +41,10 @@ fn probe_ready_marker(runner_name: Option<&str>, binary_path: &str) -> Option<&'
 /// Type alias for JSON stream
 pub type JsonStream = Pin<Box<dyn Stream<Item = serde_json::Value> + Send>>;
 const RUNNER_ERROR_TYPE: &str = "runner_error";
+
+fn shutdown_json_stream() -> JsonStream {
+    Box::pin(futures::stream::empty())
+}
 
 fn preview_line(line: &str, max_chars: usize) -> String {
     let mut chars = line.chars();
@@ -98,6 +103,27 @@ pub fn runner_error_from_event(event: &Event) -> Option<RunnerError> {
                 .to_string(),
         )
     })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn set_parent_death_signal(_expected_parent: libc::pid_t) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_parent_death_signal(expected_parent: libc::pid_t) -> std::io::Result<()> {
+    // A probe runs in its own process group, so a SIGKILL of AgentSight does
+    // not reach it. Ask the kernel to send SIGTERM when the parent dies.
+    let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // The parent may have died between fork and prctl; in that case the
+    // death signal was not delivered to this child, so check it here.
+    if unsafe { libc::getppid() } != expected_parent {
+        return Err(std::io::Error::other("parent exited before probe setup"));
+    }
+    Ok(())
 }
 
 struct ProbeProcessGuard {
@@ -257,6 +283,9 @@ impl BinaryExecutor {
     /// eBPF programs get the privileges they need while the parent process
     /// (and the user's agent) stay unprivileged.
     pub async fn get_json_stream(&self) -> Result<JsonStream, RunnerError> {
+        if shutdown::requested() {
+            return Ok(shutdown_json_stream());
+        }
         let needs_sudo = needs_sudo();
 
         if needs_sudo {
@@ -286,6 +315,13 @@ impl BinaryExecutor {
         cmd.kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(unix)]
+        {
+            let expected_parent = std::process::id() as libc::pid_t;
+            unsafe {
+                cmd.pre_exec(move || set_parent_death_signal(expected_parent));
+            }
+        }
 
         // Add additional arguments if any
         if !self.additional_args.is_empty() {
@@ -375,7 +411,14 @@ impl BinaryExecutor {
             None
         };
         if let Some(delay_ms) = startup_delay_ms {
-            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+            tokio::select! {
+                biased;
+                _ = shutdown::wait() => {
+                    ProbeProcessGuard::new(child.id(), needs_sudo).terminate();
+                    return Ok(shutdown_json_stream());
+                }
+                _ = tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)) => {}
+            }
             if let Some(status) = child.try_wait()? {
                 let label = runner_name.as_deref().unwrap_or("binary");
                 return Err(RunnerError::from(runner_startup_exit_message(
@@ -386,9 +429,14 @@ impl BinaryExecutor {
 
         if wait_for_ready {
             let marker_label = runner_name.as_deref().unwrap_or("binary");
-            match tokio::time::timeout(tokio::time::Duration::from_secs(10), ready_rx).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
+            let ready = tokio::select! {
+                biased;
+                _ = shutdown::wait() => None,
+                result = tokio::time::timeout(tokio::time::Duration::from_secs(10), ready_rx) => Some(result),
+            };
+            match ready {
+                Some(Ok(Ok(()))) => {}
+                Some(Ok(Err(_))) => {
                     let status = child.try_wait()?;
                     if status.is_none() {
                         ProbeProcessGuard::new(child.id(), needs_sudo).terminate();
@@ -402,11 +450,15 @@ impl BinaryExecutor {
                         ),
                     }));
                 }
-                Err(_) => {
+                Some(Err(_)) => {
                     ProbeProcessGuard::new(child.id(), needs_sudo).terminate();
                     return Err(RunnerError::from(format!(
                         "{marker_label} probe did not report readiness within 10 seconds"
                     )));
+                }
+                None => {
+                    ProbeProcessGuard::new(child.id(), needs_sudo).terminate();
+                    return Ok(shutdown_json_stream());
                 }
             }
         }
@@ -420,6 +472,9 @@ impl BinaryExecutor {
             debug!("Reading from binary stdout");
 
             loop {
+                if shutdown::requested() {
+                    break;
+                }
                 line.clear();
 
                 match reader.read_until(b'\n', &mut line).await {
@@ -619,6 +674,18 @@ mod tests {
             probe_ready_marker(Some("Stdio"), path.to_str().expect("utf8")),
             Some(STDIOCAP_READY_MARKER)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_death_setup_passes_for_a_live_parent() {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id() as libc::pid_t;
+        let mut cmd = std::process::Command::new("true");
+        unsafe {
+            cmd.pre_exec(move || set_parent_death_signal(parent));
+        }
+        assert!(cmd.status().expect("spawn").success());
     }
 
     #[test]

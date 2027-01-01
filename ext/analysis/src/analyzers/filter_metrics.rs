@@ -46,11 +46,18 @@ pub(crate) fn add(slot: &MetricsSlot, total: u64, filtered: u64, passed: u64) {
 
 /// Print the published counts under the given label (e.g. "HTTPFilter").
 pub(crate) fn print(label: &str, slot: &MetricsSlot) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
     match slot.get().and_then(|r| r.lock().ok()) {
-        Some(m) => println!(
-            "[{} Global Metrics] Total: {}, Filtered: {}, Passed: {}",
-            label, m.total, m.filtered, m.passed
-        ),
-        None => println!("[{} Global Metrics] No metrics available", label),
+        Some(m) => {
+            let _ = writeln!(
+                stdout,
+                "[{} Global Metrics] Total: {}, Filtered: {}, Passed: {}",
+                label, m.total, m.filtered, m.passed
+            );
+        }
+        None => {
+            let _ = writeln!(stdout, "[{} Global Metrics] No metrics available", label);
+        }
     }
 }

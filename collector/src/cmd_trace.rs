@@ -6,7 +6,8 @@ use tokio::sync::oneshot;
 
 use crate::analyzers::{
     AuthHeaderRemover, ContentRedactor, HTTPDecompressor, HTTPFilter, HTTPParser,
-    MaterializingAnalyzer, RedactionMode, SSEProcessor, SSLFilter, TimestampNormalizer,
+    MaterializingAnalyzer, McpStdioAnalyzer, RedactionMode, SSEProcessor, SSLFilter,
+    TimestampNormalizer,
 };
 use crate::binary_extractor::BinaryExtractor;
 use crate::binary_resolver::{resolve_binary_path_for_ssl, resolve_container_binary_arg};
@@ -82,6 +83,8 @@ pub(crate) struct TraceConfig {
     pub(crate) ssl_raw_data: bool,
     pub(crate) process: bool,
     pub(crate) trace_net: bool,
+    /// Report DNS questions sent over UDP to port 53 (opt-in: names can carry user data).
+    pub(crate) trace_dns: bool,
     pub(crate) process_seed_pids: Vec<PidSeed>,
     pub(crate) stdio: bool,
     pub(crate) stdio_uid: Option<u32>,
@@ -265,6 +268,9 @@ pub(crate) fn build_trace_agent_with_view(
         );
     }
 
+    // Reassemble stdio JSON-RPC lines before redaction, so a secret split
+    // across two read/write chunks is redacted in the whole message.
+    agent = agent.add_global_analyzer(Box::new(McpStdioAnalyzer::new()));
     if cfg.content_redaction != RedactionMode::Disabled {
         agent = agent.add_global_analyzer(Box::new(ContentRedactor::with_mode(
             cfg.content_redaction,
@@ -338,6 +344,9 @@ fn build_process_args(cfg: &TraceConfig) -> Vec<String> {
     let mut args = Vec::new();
     if cfg.trace_net {
         args.push("--trace-net".to_string());
+    }
+    if cfg.trace_dns {
+        args.push("--trace-dns".to_string());
     }
     if let Some(pid) = cfg.pid {
         args.extend(["-p".to_string(), pid.to_string()]);
@@ -413,6 +422,9 @@ pub(crate) async fn run_trace(
             .await
             .map_err(|e| RunnerError::from(format!("Failed to start server: {}", e)))?;
 
+    if crate::shutdown::requested() {
+        return Ok(());
+    }
     let mut stream = agent.run().await?;
 
     // Drive the stream so the analyzer chain (file logging, storage, etc.) runs.
@@ -580,9 +592,14 @@ pub(crate) async fn run_trace_silent_until_cancel(
     .map_err(|e| RunnerError::from(format!("Failed to start server: {}", e)))?;
     let server_url = server.as_ref().map(|server| server.url.clone());
 
+    if crate::shutdown::requested() {
+        return Ok(server_url);
+    }
     let mut stream = agent.run().await?;
-    let shutdown = crate::shutdown_notify();
     loop {
+        if crate::shutdown::requested() {
+            break;
+        }
         tokio::select! {
             maybe_event = stream.next() => {
                 match maybe_event {
@@ -597,7 +614,7 @@ pub(crate) async fn run_trace_silent_until_cancel(
             _ = &mut cancel => {
                 break;
             }
-            _ = shutdown.notified() => {
+            _ = crate::shutdown::wait() => {
                 break;
             }
         }
@@ -611,9 +628,17 @@ pub(crate) async fn drive_stream_until_shutdown(
     stream: &mut EventStream,
     print_events: bool,
 ) -> Result<(), RunnerError> {
-    let shutdown = crate::shutdown_notify();
     loop {
+        if crate::shutdown::requested() {
+            print_trace_shutdown();
+            break;
+        }
         tokio::select! {
+            biased;
+            _ = crate::shutdown::wait() => {
+                print_trace_shutdown();
+                break;
+            }
             maybe_event = stream.next() => {
                 match maybe_event {
                     Some(event) => {
@@ -627,10 +652,6 @@ pub(crate) async fn drive_stream_until_shutdown(
                     None => break,
                 }
             }
-            _ = shutdown.notified() => {
-                print_trace_shutdown();
-                break;
-            }
         }
     }
     Ok(())
@@ -640,10 +661,12 @@ pub(crate) async fn drain_stream_for(
     stream: &mut EventStream,
     duration: tokio::time::Duration,
 ) -> Result<(), RunnerError> {
-    let shutdown = crate::shutdown_notify();
     let deadline = tokio::time::sleep(duration);
     tokio::pin!(deadline);
     loop {
+        if crate::shutdown::requested() {
+            break;
+        }
         tokio::select! {
             maybe_event = stream.next() => {
                 match maybe_event {
@@ -658,7 +681,7 @@ pub(crate) async fn drain_stream_for(
             _ = &mut deadline => {
                 break;
             }
-            _ = shutdown.notified() => {
+            _ = crate::shutdown::wait() => {
                 break;
             }
         }
@@ -706,13 +729,18 @@ pub(crate) async fn run_debug_runner<R: Runner>(
     server_port: u16,
 ) -> Result<(), RunnerError> {
     let live_view = MaterializedView::shared_bounded();
-    let mut runner = runner.add_analyzer(Box::new(MaterializingAnalyzer::with_view(
-        live_view.clone(),
-    )));
+    let mut runner = runner
+        .add_analyzer(Box::new(McpStdioAnalyzer::new()))
+        .add_analyzer(Box::new(MaterializingAnalyzer::with_view(
+            live_view.clone(),
+        )));
     let _server_handle =
         start_web_server_if_enabled(enable_server, server_listen, server_port, live_view, None)
             .await
             .map_err(|e| RunnerError::from(format!("Failed to start server: {}", e)))?;
+    if crate::shutdown::requested() {
+        return Ok(());
+    }
     let mut stream = runner.run().await?;
     drive_stream_until_shutdown(&mut stream, !quiet).await?;
     Ok(())
@@ -733,6 +761,14 @@ mod tests {
 
         assert!(!saved.is_live_host());
         assert!(live.is_live_host());
+    }
+
+    #[test]
+    fn process_args_enable_dns_questions_only_when_asked() {
+        let mut cfg = TraceConfig::for_record();
+        assert!(!build_process_args(&cfg).contains(&"--trace-dns".to_string()));
+        cfg.trace_dns = true;
+        assert!(build_process_args(&cfg).contains(&"--trace-dns".to_string()));
     }
 
     #[test]

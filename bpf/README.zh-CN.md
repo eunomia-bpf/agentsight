@@ -283,6 +283,7 @@ make clean
 - `ppid`：父进程 ID（int32）
 - `filename`：可执行文件路径（字符串，仅 EXEC 事件）
 - `exit_code`：进程退出码（uint32，仅 EXIT 事件）
+- `exit_signal`：结束进程的信号（uint32，仅 EXIT 事件，只在进程被信号结束时出现，此时 `exit_code` 为 0）
 - `duration_ms`：进程生命周期，毫秒（uint64，仅 EXIT 事件）
 
 **文件打开事件字段：**

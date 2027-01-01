@@ -117,8 +117,24 @@ static __always_inline void update_agg_map(struct agg_key *key, u64 count, u64 b
 		new_val.last_ts = new_val.first_ts;
 		bpf_get_current_comm(new_val.comm, sizeof(new_val.comm));
 
-		if (bpf_map_update_elem(&event_agg_map, key, &new_val, BPF_NOEXIST) < 0) {
-			/* map full: bump overflow counter */
+		long err = bpf_map_update_elem(&event_agg_map, key, &new_val,
+					       BPF_NOEXIST);
+		if (err == -EEXIST) {
+			/* Another CPU inserted this key after our lookup: add
+			 * this event to its entry instead of losing it. */
+			val = bpf_map_lookup_elem(&event_agg_map, key);
+			if (val) {
+				__sync_fetch_and_add(&val->count, count);
+				if (bytes)
+					__sync_fetch_and_add(&val->total_bytes, bytes);
+				val->last_ts = bpf_ktime_get_ns();
+				bpf_get_current_comm(val->comm, sizeof(val->comm));
+				return;
+			}
+		}
+		if (err < 0) {
+			/* map full, or the entry was flushed between the two
+			 * calls: the event is lost, count it */
 			u32 zero = 0;
 			u64 *overflow = bpf_map_lookup_elem(&agg_overflow_count, &zero);
 			if (overflow)
