@@ -779,42 +779,19 @@ fn apply_live_capture(
         let family = procfs::process_family(root_pid, children, &sample.procs);
         for pid in family {
             if let Some(pid_counters) = by_pid.get(&pid) {
-                counters.process_execs += pid_counters.process_execs;
-                counters.process_exit_failure += pid_counters.process_exit_failure;
-                counters.file_events += pid_counters.file_events;
-                counters.file_failures += pid_counters.file_failures;
-                counters.network_events += pid_counters.network_events;
+                merge_audit_counters(&mut counters, pid_counters);
                 attributed.insert(pid);
             }
         }
-        if counters.process_execs == 0
-            && counters.process_exits == 0
-            && counters.process_exit_failure == 0
-            && counters.file_events == 0
-            && counters.file_failures == 0
-            && counters.network_events == 0
-        {
+        if !has_audit_activity(&counters) {
             continue;
         }
-        row.execs += counters.process_execs;
-        row.exits += counters.process_exits;
-        row.failures += counters.process_exit_failure + counters.file_failures;
-        row.files += counters.file_events;
-        row.network += counters.network_events;
-        row.add_trace(capture.trace_token);
+        apply_audit_counters_to_row(row, &counters, capture.trace_token);
     }
 
     let unattributed = by_pid
         .iter()
-        .filter(|(pid, counters)| {
-            !attributed.contains(pid)
-                && (counters.process_execs > 0
-                    || counters.process_exits > 0
-                    || counters.process_exit_failure > 0
-                    || counters.file_events > 0
-                    || counters.file_failures > 0
-                    || counters.network_events > 0)
-        })
+        .filter(|(pid, counters)| !attributed.contains(pid) && has_audit_activity(counters))
         .count();
     if unattributed == 0 {
         return;
@@ -862,13 +839,7 @@ fn guest_capture_rows(capture: &LiveCaptureSnapshot) -> Vec<AgentTopRow> {
     }
     by_root
         .into_iter()
-        .filter(|(_, (counters, _))| {
-            counters.process_execs > 0
-                || counters.process_exits > 0
-                || counters.process_exit_failure > 0
-                || counters.file_events > 0
-                || counters.network_events > 0
-        })
+        .filter(|(_, (counters, _))| has_audit_activity(counters))
         .map(|(root, (counters, pids))| {
             let comm = nodes
                 .get(&root)
@@ -895,11 +866,11 @@ fn guest_capture_rows(capture: &LiveCaptureSnapshot) -> Vec<AgentTopRow> {
                 processes: pids.len(),
                 tokens: None,
                 tools: 0,
-                execs: counters.process_execs,
-                exits: counters.process_exits,
-                failures: counters.process_exit_failure,
-                files: counters.file_events,
-                network: counters.network_events,
+                execs: 0,
+                exits: 0,
+                failures: 0,
+                files: 0,
+                network: 0,
                 unattributed: 0,
                 trace: String::new(),
                 command,
@@ -911,7 +882,7 @@ fn guest_capture_rows(capture: &LiveCaptureSnapshot) -> Vec<AgentTopRow> {
                 plan: Vec::new(),
                 subscription: None,
             };
-            row.add_trace(capture.trace_token);
+            apply_audit_counters_to_row(&mut row, &counters, capture.trace_token);
             row
         })
         .collect()
@@ -996,6 +967,38 @@ fn capture_only_root_row(capture: &LiveCaptureSnapshot, root_pid: u32) -> AgentT
         plan: Vec::new(),
         subscription: None,
     }
+}
+
+fn has_audit_activity(counters: &AuditCounters) -> bool {
+    counters.process_execs > 0
+        || counters.process_exits > 0
+        || counters.process_exit_failure > 0
+        || counters.file_events > 0
+        || counters.file_failures > 0
+        || counters.network_events > 0
+}
+
+fn merge_audit_counters(dst: &mut AuditCounters, src: &AuditCounters) {
+    dst.process_execs += src.process_execs;
+    dst.process_exits += src.process_exits;
+    dst.process_exit_success += src.process_exit_success;
+    dst.process_exit_failure += src.process_exit_failure;
+    dst.file_events += src.file_events;
+    dst.file_failures += src.file_failures;
+    dst.network_events += src.network_events;
+}
+
+fn apply_audit_counters_to_row(
+    row: &mut AgentTopRow,
+    counters: &AuditCounters,
+    trace_token: &'static str,
+) {
+    row.execs += counters.process_execs;
+    row.exits += counters.process_exits;
+    row.failures += counters.process_exit_failure + counters.file_failures;
+    row.files += counters.file_events;
+    row.network += counters.network_events;
+    row.add_trace(trace_token);
 }
 
 fn observe_audit_counters(counters: &mut AuditCounters, row: &AuditEventRow) {
@@ -1521,8 +1524,8 @@ mod tests {
             ],
             ..Snapshot::empty("capture")
         };
-        let capture =
-            LiveCaptureSnapshot::new(snapshot, 0).with_guest(Some("Lima VM default".to_string()));
+        let capture = LiveCaptureSnapshot::with_backend(snapshot, 0, "eBPF", "ebpf")
+            .with_guest(Some("Lima VM default".to_string()));
         let sample = LiveSample {
             procs: BTreeMap::from([
                 (
@@ -2285,5 +2288,93 @@ mod tests {
                 .find(|(title, _, _)| *title == "Files")
                 .is_none_or(|(_, _, items)| items.is_empty())
         );
+    }
+
+    #[test]
+    fn family_aggregation_preserves_process_exits_and_guest_counts_file_failures() {
+        let mut exit_ev = crate::model::AuditEventRow {
+            sandbox_id: None,
+            id: "exit-1".to_string(),
+            timestamp_ms: 10,
+            audit_type: "process".to_string(),
+            pid: Some(42),
+            comm: Some("node".to_string()),
+            subject: Some("node".to_string()),
+            action: Some("exit".to_string()),
+            target: None,
+            status: Some("success".to_string()),
+            summary: None,
+            details: serde_json::json!({}),
+            view_source: "view".to_string(),
+            confidence: Some(0.9),
+        };
+        let local_snap = Snapshot {
+            audit_events: vec![exit_ev.clone()],
+            ..Snapshot::empty("capture")
+        };
+        let capture = LiveCaptureSnapshot::with_backend(local_snap, 0, "eBPF", "ebpf");
+        let sample = LiveSample {
+            procs: BTreeMap::from([
+                (
+                    41,
+                    ProcInfo {
+                        pid: 41,
+                        comm: "claude".to_string(),
+                        starttime_ticks: 10,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    42,
+                    ProcInfo {
+                        pid: 42,
+                        ppid: 41,
+                        comm: "node".to_string(),
+                        starttime_ticks: 11,
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let options = TopOptions {
+            pid: None,
+            comm: None,
+            sort: "cpu".to_string(),
+            view: "all".to_string(),
+        };
+        let top = LiveView::default().build_top(
+            &sample,
+            Some(&capture),
+            &Snapshot::empty("sessions"),
+            &options,
+        );
+        let row = top.rows.iter().find(|r| r.pid == Some(41)).unwrap();
+        assert_eq!(row.exits, 1, "successful child exit must appear on parent family row");
+        assert_eq!(row.failures, 0);
+
+        exit_ev.audit_type = "file".to_string();
+        exit_ev.action = Some("write".to_string());
+        exit_ev.status = Some("failure".to_string());
+        exit_ev.target = Some("/workspace/out.txt".to_string());
+        let guest_snap = Snapshot {
+            audit_events: vec![exit_ev],
+            ..Snapshot::empty("capture")
+        };
+        let guest_cap = LiveCaptureSnapshot::with_backend(guest_snap, 0, "eBPF", "ebpf")
+            .with_guest(Some("Lima VM default".to_string()));
+        let top_guest = LiveView::default().build_top(
+            &sample,
+            Some(&guest_cap),
+            &Snapshot::empty("sessions"),
+            &options,
+        );
+        let guest = top_guest
+            .rows
+            .iter()
+            .find(|r| r.session == "guest:42")
+            .unwrap();
+        assert_eq!(guest.files, 1);
+        assert_eq!(guest.failures, 1);
     }
 }

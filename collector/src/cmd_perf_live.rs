@@ -448,6 +448,16 @@ async fn consume_live_capture_stream(
 
 fn live_capture_status_note(state: &LiveCaptureState, fallback: Option<&str>) -> Option<String> {
     let Some(root_pid) = state.root_pid else {
+        if state.consumer_stopped {
+            let source = state
+                .guest_label
+                .as_deref()
+                .unwrap_or(state.backend_label);
+            let status = state.consumer_status.as_deref().unwrap_or("stopped");
+            return Some(format!(
+                "{source} capture stopped ({status}); showing process snapshots and agent-native sessions only"
+            ));
+        }
         return fallback.map(str::to_string);
     };
     let status = state
@@ -578,6 +588,12 @@ fn record_live_capture_event(state: &Arc<Mutex<LiveCaptureState>>, event: &Event
         if diagnostic_event == Some("ETW_DECODE_ERROR") {
             state.etw_decode_errors += 1;
         }
+    }
+    if let Some(error) = crate::runners::common::runner_error_from_event(event) {
+        state.consumer_stopped = true;
+        state.consumer_stop_count += 1;
+        state.consumer_status = Some(error.to_string());
+        return;
     }
     if diagnostic_type == Some("runner_consumer_stopped")
         || diagnostic_event == Some("ETW_CONSUMER_STOPPED")
@@ -1160,5 +1176,29 @@ mod tests {
         let counters = crate::model::AuditCounters::by_pid(&snap.audit_events);
         assert_eq!(counters[&4301].file_events, 4);
         assert_eq!(counters[&4301].file_failures, 1);
+    }
+
+    #[test]
+    fn lima_runner_error_updates_live_capture_status_note() {
+        let state = Arc::new(Mutex::new(LiveCaptureState {
+            guest_label: Some("Lima VM default".to_string()),
+            ..LiveCaptureState::default()
+        }));
+        let err_event = Event::new_with_timestamp(
+            100,
+            "diagnostic".to_string(),
+            0,
+            "lima".to_string(),
+            serde_json::json!({
+                "type": "runner_error",
+                "runner": "lima",
+                "message": "lima exited with status 1"
+            }),
+        );
+        record_live_capture_event(&state, &err_event);
+        let guard = state.lock().unwrap();
+        let note = live_capture_status_note(&guard, Some("running in Lima VM default")).unwrap();
+        assert!(note.contains("Lima VM default capture stopped"), "{note}");
+        assert!(note.contains("lima exited with status 1"), "{note}");
     }
 }
