@@ -29,6 +29,7 @@ struct StreamState {
     received: usize,
     retained: usize,
     limited: bool,
+    decompression_error: bool,
 }
 
 impl StreamingSSE {
@@ -126,6 +127,7 @@ impl StreamingSSE {
                 received: 0,
                 retained: 0,
                 limited: false,
+                decompression_error: false,
             }
         });
         state.content.last_update = event.timestamp;
@@ -136,6 +138,9 @@ impl StreamingSSE {
             state.content.capture_metadata = CaptureMetadataAccumulator::default();
         }
         state.content.capture_metadata.observe_event(&event);
+        if event.data["decompression_error"] == true {
+            state.decompression_error = true;
+        }
         let ended = event.data["end_stream"] == true || !is_chunk;
         let available = MAX_SSE_BYTES
             .saturating_sub(state.received)
@@ -209,7 +214,13 @@ impl StreamState {
         if !self.limited {
             self.consume_records(true);
         }
-        let reason = if self.limited { "truncated" } else { reason };
+        let reason = if self.decompression_error {
+            "decompression_error"
+        } else if self.limited {
+            "truncated"
+        } else {
+            reason
+        };
         let reason = if reason == "done"
             && self.content.events.iter().any(|event| {
                 event.event.as_deref() == Some("error")
@@ -245,6 +256,9 @@ impl StreamState {
                 || !self.remainder.is_empty()
                 || self.content.protocol_mismatch
         );
+        if self.decompression_error {
+            output.data["decompression_error"] = json!(true);
+        }
         output.data["response_id"] = json!(self.content.response_id);
         if self.content.protocol_mismatch {
             output.data["correlation_status"] = json!("ambiguous");

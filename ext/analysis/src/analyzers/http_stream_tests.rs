@@ -727,3 +727,24 @@ async fn truncated_stream_keeps_prefix_and_never_claims_http_completion() {
     assert_eq!(response.data["capture_truncated"], true);
     assert_eq!(response.data["capture_fragment_count"], 1);
 }
+
+#[tokio::test]
+async fn corrupt_compressed_sse_stream_does_not_report_complete() {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &delta("gzip", "first")).unwrap();
+    let mut compressed = encoder.finish().unwrap();
+    let last = compressed.len() - 1;
+    compressed[last] ^= 0xff;
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+        compressed.len()
+    )
+    .into_bytes();
+    response.extend(compressed);
+
+    let output = pipeline(vec![request(1, "0xbadgz"), ssl(2, "0xbadgz", "READ", &response)]).await;
+    assert_eq!(output.len(), 2, "{output:#?}");
+    assert_eq!(output[1].data["completion_reason"], "decompression_error");
+    assert_eq!(output[1].data["incomplete"], true);
+    assert_eq!(output[1].data["decompression_error"], true);
+}

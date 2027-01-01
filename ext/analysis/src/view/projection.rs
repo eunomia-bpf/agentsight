@@ -393,12 +393,7 @@ impl MaterializedView {
             .clone()
             .or_else(|| req.correlation_status.clone());
         call_row.correlation_version = resp.correlation_version.or(req.correlation_version);
-        call_row.completion_reason = resp.completion_reason.clone();
-        if resp.attributes.get("incomplete").and_then(Value::as_bool) == Some(true) {
-            call_row.status = "partial".to_string();
-        } else if resp.completion_reason.as_deref() == Some("error") {
-            call_row.status = "error".to_string();
-        }
+        apply_response_outcome(&mut call_row, resp);
         if let Some(usage) = self.ingest_response_usage_and_tools(
             resp,
             &llm_call_id,
@@ -422,10 +417,10 @@ impl MaterializedView {
             Some(&model),
             "call",
             req.host.as_deref(),
-            if status_code.map(|c| c >= 400).unwrap_or(false) {
-                "failure"
-            } else {
-                "success"
+            match call_row.status.as_str() {
+                "error" => "failure",
+                "partial" => "partial",
+                _ => "success",
             },
             "LLM call",
             response_body.as_ref(),
@@ -518,12 +513,7 @@ impl MaterializedView {
         call_row.correlation_method = resp.correlation_method.clone();
         call_row.correlation_status = Some("unlinked".to_string());
         call_row.correlation_version = resp.correlation_version;
-        call_row.completion_reason = resp.completion_reason.clone();
-        if resp.attributes.get("incomplete").and_then(Value::as_bool) == Some(true) {
-            call_row.status = "partial".to_string();
-        } else if resp.completion_reason.as_deref() == Some("error") {
-            call_row.status = "error".to_string();
-        }
+        apply_response_outcome(&mut call_row, resp);
         if let Some(usage) = self.ingest_response_usage_and_tools(
             resp,
             &llm_call_id,
@@ -800,7 +790,7 @@ impl MaterializedView {
                     end_timestamp_ms: Some(event.timestamp_ms),
                     duration_ms,
                     status: Some("completed".to_string()),
-                    input: serde_json::json!({}),
+                    input: serde_json::Value::Object(serde_json::Map::new()),
                     output: serde_json::json!({}),
                     related_pid: Some(pid),
                     related_event_id: Some(event.event_id.clone()),
@@ -856,6 +846,39 @@ impl MaterializedView {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_observed_sse_tool(
+        &mut self,
+        event: &CanonicalEvent,
+        llm_call_id: &str,
+        pid: u32,
+        confidence: f32,
+        name: &str,
+        tool_call_id: Option<&str>,
+        fallback_id: String,
+        input: Value,
+    ) -> ViewResult<()> {
+        let tool_id = tool_call_id.map(str::to_string).unwrap_or(fallback_id);
+        self.emit_tool_call(ToolCallRow {
+            id: format!("tool-{llm_call_id}-{tool_id}"),
+            session_id: None,
+            conversation_id: Some(format!("conv-{llm_call_id}")),
+            timestamp_ms: event.timestamp_ms,
+            tool_name: Some(name.to_string()),
+            tool_call_id: tool_call_id.map(str::to_string),
+            start_timestamp_ms: Some(event.timestamp_ms),
+            end_timestamp_ms: None,
+            duration_ms: None,
+            status: Some("observed".to_string()),
+            input,
+            output: Value::Null,
+            related_pid: Some(pid),
+            related_event_id: Some(event.event_id.clone()),
+            view_source: "view".to_string(),
+            confidence: Some(confidence),
+        })
+    }
+
     fn ingest_sse_tools(
         &mut self,
         event: &CanonicalEvent,
@@ -863,40 +886,76 @@ impl MaterializedView {
         pid: u32,
         confidence: f32,
     ) -> ViewResult<()> {
-        if let Some(openai_json) = event
+        let parsed_json = event
             .attributes
             .get("json_content")
             .and_then(Value::as_str)
-            .and_then(parse_json_str)
-            && let Some(tool_calls) = openai_json.get("tool_calls").and_then(Value::as_array)
+            .and_then(parse_json_str);
+
+        if let Some(tool_calls) = parsed_json
+            .as_ref()
+            .and_then(|json| json.get("tool_calls"))
+            .and_then(Value::as_array)
         {
             for (idx, tool_call) in tool_calls.iter().enumerate() {
                 let function = tool_call.get("function").unwrap_or(&Value::Null);
                 let name = function.get("name").and_then(Value::as_str).unwrap_or("?");
                 let tool_call_id = tool_call.get("id").and_then(Value::as_str);
                 let arguments = function.get("arguments").and_then(Value::as_str);
-                let tool_id = tool_call_id
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("openai-tool-{idx}"));
-                self.emit_tool_call(ToolCallRow {
-                    id: format!("tool-{llm_call_id}-{tool_id}"),
-                    session_id: None,
-                    conversation_id: Some(format!("conv-{llm_call_id}")),
-                    timestamp_ms: event.timestamp_ms,
-                    tool_name: Some(name.to_string()),
-                    tool_call_id: tool_call_id.map(str::to_string),
-                    start_timestamp_ms: Some(event.timestamp_ms),
-                    end_timestamp_ms: None,
-                    duration_ms: None,
-                    status: Some("observed".to_string()),
-                    input: parse_optional_json(arguments),
-                    output: Value::Null,
-                    related_pid: Some(pid),
-                    related_event_id: Some(event.event_id.clone()),
-                    view_source: "view".to_string(),
-                    confidence: Some(confidence),
-                })?;
+                self.emit_observed_sse_tool(
+                    event,
+                    llm_call_id,
+                    pid,
+                    confidence,
+                    name,
+                    tool_call_id,
+                    format!("openai-tool-{idx}"),
+                    parse_optional_json(arguments),
+                )?;
             }
+        }
+
+        // Prefer reconstructed Anthropic content_blocks from SSEProcessor, which
+        // carry arguments streamed across `input_json_delta` frames. Fall back to
+        // raw `sse_events` content_block_start entries for legacy events.
+        let mut emitted_anthropic_from_blocks = false;
+        if let Some(blocks) = parsed_json
+            .as_ref()
+            .and_then(|json| json.get("content_blocks"))
+            .and_then(Value::as_array)
+        {
+            for (idx, block) in blocks.iter().enumerate() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                    continue;
+                }
+                emitted_anthropic_from_blocks = true;
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
+                let tool_call_id = block.get("id").and_then(Value::as_str);
+                let input = match block.get("input") {
+                    Some(v) if !v.is_null() => v.clone(),
+                    _ => {
+                        let partial = block.get("partial_json").and_then(Value::as_str);
+                        if partial.is_none_or(|s| s.trim().is_empty()) {
+                            Value::Object(serde_json::Map::new())
+                        } else {
+                            parse_optional_json(partial)
+                        }
+                    }
+                };
+                self.emit_observed_sse_tool(
+                    event,
+                    llm_call_id,
+                    pid,
+                    confidence,
+                    name,
+                    tool_call_id,
+                    format!("tool-{idx}"),
+                    input,
+                )?;
+            }
+        }
+        if emitted_anthropic_from_blocks {
+            return Ok(());
         }
 
         let Some(events) = event.attributes.get("sse_events").and_then(Value::as_array) else {
@@ -912,27 +971,16 @@ impl MaterializedView {
             let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
             let tool_call_id = block.get("id").and_then(Value::as_str);
             let input_json = block.get("input").map(Value::to_string);
-            let tool_id = tool_call_id
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("tool-{idx}"));
-            self.emit_tool_call(ToolCallRow {
-                id: format!("tool-{llm_call_id}-{tool_id}"),
-                session_id: None,
-                conversation_id: Some(format!("conv-{llm_call_id}")),
-                timestamp_ms: event.timestamp_ms,
-                tool_name: Some(name.to_string()),
-                tool_call_id: tool_call_id.map(str::to_string),
-                start_timestamp_ms: Some(event.timestamp_ms),
-                end_timestamp_ms: None,
-                duration_ms: None,
-                status: Some("observed".to_string()),
-                input: parse_optional_json(input_json.as_deref()),
-                output: Value::Null,
-                related_pid: Some(pid),
-                related_event_id: Some(event.event_id.clone()),
-                view_source: "view".to_string(),
-                confidence: Some(confidence),
-            })?;
+            self.emit_observed_sse_tool(
+                event,
+                llm_call_id,
+                pid,
+                confidence,
+                name,
+                tool_call_id,
+                format!("tool-{idx}"),
+                parse_optional_json(input_json.as_deref()),
+            )?;
         }
         Ok(())
     }
@@ -1433,6 +1481,19 @@ fn llm_call_row(
         correlation_status: None,
         correlation_version: None,
         completion_reason: None,
+    }
+}
+
+fn apply_response_outcome(call_row: &mut LlmCallRow, resp: &CanonicalEvent) {
+    call_row.completion_reason = resp.completion_reason.clone();
+    let incomplete = resp.attributes.get("incomplete").and_then(Value::as_bool) == Some(true)
+        || resp.attributes.get("body_truncated").and_then(Value::as_bool) == Some(true);
+    if resp.completion_reason.as_deref() == Some("error")
+        || call_row.status_code.is_some_and(|code| code >= 400)
+    {
+        call_row.status = "error".to_string();
+    } else if incomplete {
+        call_row.status = "partial".to_string();
     }
 }
 
@@ -2381,5 +2442,159 @@ mod tests {
         assert_eq!(row.status.as_deref(), Some("success"));
         assert_eq!(row.duration_ms, Some(25));
         assert_eq!(row.output["content"][0]["text"], "echo:hello");
+    }
+
+    #[test]
+    fn truncated_http_200_and_sse_provider_error_align_call_and_audit_status() {
+        let mut view = MaterializedView::new();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_000,
+            "http_parser".to_string(),
+            50,
+            "agent".to_string(),
+            json!({
+                "tid": 7,
+                "message_type": "request",
+                "http_exchange_id": "ex-trunc",
+                "method": "POST",
+                "path": "/v1/messages",
+                "headers": { "host": "api.anthropic.com" },
+                "body": "{\"model\":\"claude-sonnet-4\"}"
+            }),
+        ))
+        .unwrap();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_100,
+            "http_parser".to_string(),
+            50,
+            "agent".to_string(),
+            json!({
+                "tid": 7,
+                "message_type": "response",
+                "http_exchange_id": "ex-trunc",
+                "status_code": 200,
+                "body_truncated": true,
+                "completion_reason": "truncated",
+                "body": "{\"id\":\"msg_1\""
+            }),
+        ))
+        .unwrap();
+
+        view.ingest_event(&Event::new_with_timestamp(
+            2_000,
+            "http_parser".to_string(),
+            50,
+            "agent".to_string(),
+            json!({
+                "tid": 7,
+                "message_type": "request",
+                "http_exchange_id": "ex-err",
+                "method": "POST",
+                "path": "/v1/messages",
+                "headers": { "host": "api.anthropic.com" },
+                "body": "{\"model\":\"claude-sonnet-4\"}"
+            }),
+        ))
+        .unwrap();
+        view.ingest_event(&Event::new_with_timestamp(
+            2_100,
+            "sse_processor".to_string(),
+            50,
+            "agent".to_string(),
+            json!({
+                "tid": 7,
+                "http_exchange_id": "ex-err",
+                "status_code": 200,
+                "completion_reason": "error",
+                "incomplete": false,
+                "text_content": "",
+                "sse_events": [{ "event": "error", "parsed_data": { "type": "error", "error": { "type": "overloaded_error" } } }]
+            }),
+        ))
+        .unwrap();
+
+        let calls = view.llm_call_rows(50);
+        let trunc_call = calls
+            .iter()
+            .find(|c| c.http_exchange_id.as_deref() == Some("ex-trunc"))
+            .unwrap();
+        assert_eq!(trunc_call.status, "partial");
+        let err_call = calls
+            .iter()
+            .find(|c| c.http_exchange_id.as_deref() == Some("ex-err"))
+            .unwrap();
+        assert_eq!(err_call.status, "error");
+
+        let audits = view.audit_rows(Some("llm"), 50);
+        assert!(audits.iter().any(|a| a.id.contains(&trunc_call.id) && a.status.as_deref() == Some("partial")));
+        assert!(audits.iter().any(|a| a.id.contains(&err_call.id) && a.status.as_deref() == Some("failure")));
+    }
+
+    #[test]
+    fn streamed_anthropic_tool_uses_reconstructed_content_block_input() {
+        let mut view = MaterializedView::new();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_000,
+            "http_parser".to_string(),
+            77,
+            "claude".to_string(),
+            json!({
+                "tid": 7,
+                "message_type": "request",
+                "http_exchange_id": "ex-todo",
+                "method": "POST",
+                "path": "/v1/messages",
+                "headers": { "host": "api.anthropic.com" },
+                "body": "{\"model\":\"claude-sonnet-4\"}"
+            }),
+        ))
+        .unwrap();
+        let json_content = json!({
+            "content_blocks": [{
+                "index": 0,
+                "type": "tool_use",
+                "id": "toolu_plan_1",
+                "name": "TodoWrite",
+                "partial_json": "{\"todos\":[{\"content\":\"ship\",\"status\":\"in_progress\"}]}",
+                "input": { "todos": [{ "content": "ship", "status": "in_progress" }] },
+                "complete": true
+            }]
+        })
+        .to_string();
+        view.ingest_event(&Event::new_with_timestamp(
+            1_200,
+            "sse_processor".to_string(),
+            77,
+            "claude".to_string(),
+            json!({
+                "tid": 7,
+                "http_exchange_id": "ex-todo",
+                "status_code": 200,
+                "completion_reason": "done",
+                "incomplete": false,
+                "json_content": json_content,
+                "sse_events": [{
+                    "event": "content_block_start",
+                    "parsed_data": {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "toolu_plan_1",
+                            "name": "TodoWrite",
+                            "input": {}
+                        }
+                    }
+                }]
+            }),
+        ))
+        .unwrap();
+
+        let snap = view.export_snapshot(crate::model::SnapshotOptions { audit_limit: 50 });
+        assert_eq!(snap.tool_calls.len(), 1);
+        let tool = &snap.tool_calls[0];
+        assert_eq!(tool.tool_name.as_deref(), Some("TodoWrite"));
+        assert_eq!(tool.input["todos"][0]["content"], "ship");
+        assert_eq!(tool.input["todos"][0]["status"], "in_progress");
     }
 }

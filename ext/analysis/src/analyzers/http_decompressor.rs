@@ -51,24 +51,7 @@ impl HTTPDecompressor {
         let Ok(decompressed) = decompress_body(&encoding, &payload) else {
             return event;
         };
-        let decompressed_len = decompressed.len();
-        let decompressed_body = String::from_utf8_lossy(&decompressed).to_string();
-
-        event.data["body"] = Value::String(decompressed_body);
-        event.data["body_hex"] = Value::String(hex::encode(&decompressed));
-        event.data["has_body"] = Value::Bool(decompressed_len > 0);
-        event.data["content_length"] = json!(decompressed_len);
-        event.data["decompressed"] = Value::Bool(true);
-        event.data["original_content_encoding"] = Value::String(encoding);
-        event.data["decompressed_body_size"] = json!(decompressed_len);
-
-        if let Some(headers) = event.data.get_mut("headers").and_then(Value::as_object_mut) {
-            headers.remove("content-encoding");
-            headers.remove("Content-Encoding");
-            headers.remove("content-length");
-            headers.remove("Content-Length");
-        }
-
+        apply_decompressed_body(&mut event, &decompressed, encoding, true);
         event
     }
 }
@@ -92,6 +75,10 @@ struct ChunkDecoders {
 
 enum StreamDecoder {
     Gzip(flate2::write::GzDecoder<Vec<u8>>),
+    /// Waiting for at least two bytes of a `deflate` stream so a split
+    /// 2-byte zlib header (e.g. `0x78` alone in the first chunk) is not
+    /// misclassified as raw deflate.
+    PendingDeflate(Vec<u8>),
     Zlib(flate2::write::ZlibDecoder<Vec<u8>>),
     Deflate(flate2::write::DeflateDecoder<Vec<u8>>),
     Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
@@ -99,15 +86,10 @@ enum StreamDecoder {
 }
 
 impl StreamDecoder {
-    /// `first` is the start of the compressed body; it tells a zlib-wrapped
-    /// `deflate` body from a raw one, as the whole-body path does by trying.
-    fn new(encoding: &str, first: &[u8]) -> Option<Self> {
+    fn new(encoding: &str) -> Option<Self> {
         Some(match encoding {
             "gzip" | "x-gzip" => Self::Gzip(flate2::write::GzDecoder::new(Vec::new())),
-            "deflate" if is_zlib_header(first) => {
-                Self::Zlib(flate2::write::ZlibDecoder::new(Vec::new()))
-            }
-            "deflate" => Self::Deflate(flate2::write::DeflateDecoder::new(Vec::new())),
+            "deflate" => Self::PendingDeflate(Vec::with_capacity(2)),
             "br" | "brotli" => {
                 Self::Brotli(Box::new(brotli::DecompressorWriter::new(Vec::new(), 4096)))
             }
@@ -121,6 +103,19 @@ impl StreamDecoder {
         fn run<W: Write>(writer: &mut W, bytes: &[u8]) -> std::io::Result<()> {
             writer.write_all(bytes)?;
             writer.flush()
+        }
+        if let Self::PendingDeflate(prefix) = self {
+            prefix.extend_from_slice(bytes);
+            if prefix.len() < 2 && !end {
+                return Ok(Vec::new());
+            }
+            let combined = std::mem::take(prefix);
+            *self = if is_zlib_header(&combined) {
+                Self::Zlib(flate2::write::ZlibDecoder::new(Vec::new()))
+            } else {
+                Self::Deflate(flate2::write::DeflateDecoder::new(Vec::new()))
+            };
+            return self.feed(&combined, end);
         }
         match self {
             Self::Gzip(decoder) => {
@@ -152,6 +147,7 @@ impl StreamDecoder {
                 run(decoder, bytes)?;
                 Ok(std::mem::take(decoder.get_mut()))
             }
+            Self::PendingDeflate(_) => unreachable!("resolved above"),
         }
     }
 }
@@ -199,7 +195,7 @@ impl ChunkDecoders {
                     self.decoders.remove(&oldest);
                 }
                 self.next_seq += 1;
-                let decoder = StreamDecoder::new(&encoding, &payload);
+                let decoder = StreamDecoder::new(&encoding);
                 self.decoders.insert(id.clone(), (self.next_seq, decoder));
             }
             let (_, decoder) = self.decoders.get_mut(&id).expect("inserted above");
@@ -224,19 +220,31 @@ impl ChunkDecoders {
                 Vec::new()
             }
         };
-        event.data["body"] = Value::String(String::from_utf8_lossy(&decoded).to_string());
-        event.data["body_hex"] = Value::String(hex::encode(&decoded));
-        event.data["has_body"] = Value::Bool(!decoded.is_empty());
-        event.data["content_length"] = json!(decoded.len());
-        event.data["decompressed"] = Value::Bool(true);
-        event.data["original_content_encoding"] = Value::String(encoding);
-        if let Some(headers) = event.data.get_mut("headers").and_then(Value::as_object_mut) {
-            headers.retain(|key, _| {
-                !key.eq_ignore_ascii_case("content-encoding")
-                    && !key.eq_ignore_ascii_case("content-length")
-            });
-        }
+        apply_decompressed_body(&mut event, &decoded, encoding, false);
         event
+    }
+}
+
+fn apply_decompressed_body(
+    event: &mut Event,
+    decoded: &[u8],
+    encoding: String,
+    include_decompressed_size: bool,
+) {
+    event.data["body"] = Value::String(String::from_utf8_lossy(decoded).to_string());
+    event.data["body_hex"] = Value::String(hex::encode(decoded));
+    event.data["has_body"] = Value::Bool(!decoded.is_empty());
+    event.data["content_length"] = json!(decoded.len());
+    event.data["decompressed"] = Value::Bool(true);
+    event.data["original_content_encoding"] = Value::String(encoding);
+    if include_decompressed_size {
+        event.data["decompressed_body_size"] = json!(decoded.len());
+    }
+    if let Some(headers) = event.data.get_mut("headers").and_then(Value::as_object_mut) {
+        headers.retain(|key, _| {
+            !key.eq_ignore_ascii_case("content-encoding")
+                && !key.eq_ignore_ascii_case("content-length")
+        });
     }
 }
 
@@ -597,5 +605,49 @@ mod tests {
             hex::decode(event.data["body_hex"].as_str().unwrap()).unwrap(),
             b"data: {\"usage\":{\"total_tokens\":7}}\n\n"
         );
+    }
+
+    #[tokio::test]
+    async fn fragmented_single_byte_zlib_header_decodes_incrementally() {
+        let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(sse).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert!(compressed.len() >= 4 && compressed[0] == 0x78);
+
+        let make_chunk = |ts: u64, bytes: &[u8], end: bool| {
+            Event::new_with_timestamp(
+                ts,
+                "http_parser".to_string(),
+                100,
+                "agent".to_string(),
+                json!({
+                    "message_type": "response_chunk",
+                    "http_exchange_id": "ex-zlib-split",
+                    "headers": {
+                        "content-type": "text/event-stream",
+                        "content-encoding": "deflate"
+                    },
+                    "body": String::from_utf8_lossy(bytes),
+                    "body_hex": hex::encode(bytes),
+                    "end_stream": end,
+                }),
+            )
+        };
+
+        let mut decompressor = HTTPDecompressor::new();
+        let stream: EventStream = Box::pin(futures::stream::iter(vec![
+            make_chunk(1, &compressed[..1], false),
+            make_chunk(2, &compressed[1..3], false),
+            make_chunk(3, &compressed[3..], true),
+        ]));
+        let out: Vec<Event> = decompressor.process(stream).await.unwrap().collect().await;
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|e| e.data.get("decompression_error").is_none()));
+        let combined: String = out
+            .iter()
+            .filter_map(|e| e.data["body"].as_str())
+            .collect();
+        assert_eq!(combined.as_bytes(), sse);
     }
 }
