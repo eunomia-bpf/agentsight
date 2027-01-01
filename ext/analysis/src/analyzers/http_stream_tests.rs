@@ -433,7 +433,7 @@ fn partial_transfer_chunk_framing_is_checked() {
 }
 
 #[tokio::test]
-async fn compressed_sse_with_content_length_is_decoded() { {
+async fn compressed_sse_with_content_length_is_decoded() {
     use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
