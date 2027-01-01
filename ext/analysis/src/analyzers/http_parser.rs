@@ -708,37 +708,39 @@ impl HTTPParser {
             return terminal_events;
         }
         let ssl_data = &event.data;
+        // A truncated TLS record lost its tail (or all of its payload when
+        // userspace emits `data: null` with `truncated: true` / `bytes_lost`).
+        // HTTP/1 and active HTTP/2 connections handle realignment themselves;
+        // anything else (including WebSocket compression state) must stop
+        // matching so lost bytes cannot desynchronize later frames.
+        let capture_cut = ssl_data["truncated"] == true
+            || ssl_data
+                .get("bytes_lost")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|n| n > 0);
 
-        let data_str = match ssl_data.get("data").and_then(|v| v.as_str()) {
-            Some(s) => s,
+        let data_bytes = match ssl_data.get("data").and_then(|v| v.as_str()) {
+            Some(data_str) => ssl_data
+                .get("data_hex")
+                .and_then(|v| v.as_str())
+                .and_then(|v| hex::decode(v).ok())
+                .unwrap_or_else(|| ssl_json_string_to_bytes(data_str)),
+            None if capture_cut => Vec::new(),
             None => {
                 terminal_events.push(event);
                 return terminal_events;
             }
         };
 
-        let data_bytes = ssl_data
-            .get("data_hex")
-            .and_then(|v| v.as_str())
-            .and_then(|v| hex::decode(v).ok())
-            .unwrap_or_else(|| ssl_json_string_to_bytes(data_str));
-        // A truncated TLS record lost its tail. HTTP/1 handles that itself
-        // (the message is emitted marked, and framing realigns when the lost
-        // length is known). For anything else the lost bytes may desynchronize
-        // frames or compression state, so stop matching this connection.
-        let capture_cut = event.data["truncated"] == true
-            || event
-                .data
-                .get("bytes_lost")
-                .and_then(serde_json::Value::as_u64)
-                .is_some_and(|n| n > 0);
+        let ws_active = self.websocket.connections.contains_key(&connection.id);
         // An HTTP/2 connection already being parsed handles a cut record
         // itself: a loss inside one DATA frame's payload can be skipped.
         if connection.exact
             && capture_cut
-            && !self.http1.contains_key(&connection.id)
-            && !self.http2.contains_key(&connection.id)
-            && !looks_like_http1_fragment(&data_bytes)
+            && (ws_active
+                || (!self.http1.contains_key(&connection.id)
+                    && !self.http2.contains_key(&connection.id)
+                    && !looks_like_http1_fragment(&data_bytes)))
         {
             terminal_events.extend(self.terminate_connection_state(
                 &event,
@@ -5787,5 +5789,77 @@ Content-Length: {}\r\n\r\n{body}",
         let parsed = parsed_http(&output);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].data["path"], "/next");
+    }
+
+    #[tokio::test]
+    async fn completely_lost_null_ssl_record_stops_stale_http1_pairing() {
+        let mut lost = ssl_event(2, "READ/RECV", Vec::new());
+        lost.data["data"] = serde_json::Value::Null;
+        lost.data["len"] = serde_json::json!(524_288);
+        lost.data["truncated"] = serde_json::json!(true);
+        lost.data["bytes_lost"] = serde_json::json!(524_288);
+
+        let output = run_parser(vec![
+            ssl_event(1, "WRITE/SEND", b"GET /first HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()),
+            lost,
+            ssl_event(
+                3,
+                "READ/RECV",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            ),
+        ])
+        .await;
+
+        let parsed = parsed_http(&output);
+        assert_eq!(
+            parsed.len(),
+            1,
+            "response after unrecoverable null loss must not pair: {output:#?}"
+        );
+        assert_eq!(parsed[0].data["path"], "/first");
+        assert!(output.iter().any(|e| {
+            e.source == "http_correlation" && e.data["completion_reason"] == "truncated"
+        }));
+    }
+
+    #[tokio::test]
+    async fn completely_lost_null_ssl_record_invalidates_active_http2_connection() {
+        let mut req_enc = HpackEncoder::new();
+        let mut resp_enc = HpackEncoder::new();
+        let mut h2_req = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        h2_req.extend(frame(
+            0x1,
+            0x5,
+            1,
+            &req_enc.encode([(&b":method"[..], &b"GET"[..]), (&b":path"[..], &b"/one"[..])]),
+        ));
+
+        let mut lost = ssl_event(2, "READ/RECV", Vec::new());
+        lost.data["data"] = serde_json::Value::Null;
+        lost.data["len"] = serde_json::json!(524_288);
+        lost.data["truncated"] = serde_json::json!(true);
+        lost.data["bytes_lost"] = serde_json::json!(524_288);
+
+        let mut h2_resp = frame(
+            0x1,
+            0x4,
+            1,
+            &resp_enc.encode([(&b":status"[..], &b"200"[..])]),
+        );
+        h2_resp.extend(frame(0x0, 0x1, 1, b"ok"));
+
+        let output = run_parser(vec![
+            ssl_event(1, "WRITE/SEND", h2_req),
+            lost,
+            ssl_event(3, "READ/RECV", h2_resp),
+        ])
+        .await;
+
+        let parsed = parsed_http(&output);
+        assert_eq!(parsed.len(), 1, "HTTP/2 response after null loss must not pair: {output:#?}");
+        assert_eq!(parsed[0].data["message_type"], "request");
+        assert!(output.iter().any(|e| {
+            e.source == "http_correlation" && e.data["completion_reason"] == "capture_loss"
+        }));
     }
 }

@@ -47,7 +47,9 @@ struct {
  * chunk size, so the subsequent clamp is preserved. */
 static __always_inline u32 clamp_probe_size(size_t len, u32 max_n)
 {
-    u32 n = (u32)len;
+    /* Clamp before masking so lengths >= 512 KiB saturate at max_n instead of
+     * wrapping modulo 0x7ffff (all callers pass max_n <= MAX_BUF_SIZE <= 0x7ffff). */
+    u32 n = len > (size_t)max_n ? max_n : (u32)len;
 
     n &= 0x7ffff;
     if (n > max_n)
@@ -414,7 +416,14 @@ int BPF_UPROBE(probe_boringssl_SSL_rw_enter, void *ssl, void *buf, int num)
     return SSL_rw_enter(ssl, buf, TLS_LIBRARY_BORINGSSL);
 }
 
-static int SSL_exit(struct pt_regs *ctx, int rw) {
+static __always_inline void clear_ssl_call_maps(u32 *tid) {
+    bpf_map_delete_elem(&bufs, tid);
+    bpf_map_delete_elem(&start_ns, tid);
+    bpf_map_delete_elem(&transport_handles, tid);
+    bpf_map_delete_elem(&tls_libraries, tid);
+}
+
+static __always_inline int emit_ssl_exit(int rw, size_t len) {
     int ret = 0;
     u64 pid_tgid = bpf_get_current_pid_tgid();
     u32 pid = pid_tgid >> 32;
@@ -426,9 +435,8 @@ static int SSL_exit(struct pt_regs *ctx, int rw) {
         return 0;
     }
 
-    /* store arg info for later lookup */
     u64 *bufp = bpf_map_lookup_elem(&bufs, &tid);
-    if (bufp == 0)
+    if (!bufp)
         return 0;
 
     u64 *tsp = bpf_map_lookup_elem(&start_ns, &tid);
@@ -439,22 +447,14 @@ static int SSL_exit(struct pt_regs *ctx, int rw) {
     u64 *handlep = bpf_map_lookup_elem(&transport_handles, &tid);
     u8 *libraryp = bpf_map_lookup_elem(&tls_libraries, &tid);
 
-    int len = PT_REGS_RC(ctx);
-    if (len <= 0) { // no data
-        bpf_map_delete_elem(&bufs, &tid);
-        bpf_map_delete_elem(&start_ns, &tid);
-        bpf_map_delete_elem(&transport_handles, &tid);
-        bpf_map_delete_elem(&tls_libraries, &tid);
+    if (len == 0) {
+        clear_ssl_call_maps(&tid);
         return 0;
     }
 
-    /* reserve space in ring buffer */
     struct probe_SSL_data_t *data = reserve_event();
     if (!data) {
-        bpf_map_delete_elem(&bufs, &tid);
-        bpf_map_delete_elem(&start_ns, &tid);
-        bpf_map_delete_elem(&transport_handles, &tid);
-        bpf_map_delete_elem(&tls_libraries, &tid);
+        clear_ssl_call_maps(&tid);
         return 0;
     }
 
@@ -465,36 +465,32 @@ static int SSL_exit(struct pt_regs *ctx, int rw) {
     data->pid = pid;
     data->tid = tid;
     data->uid = uid;
-    data->len = (u32)len;
+    data->len = len > (size_t)0xffffffffU ? 0xffffffffU : (u32)len;
     data->buf_filled = 0;
     data->buf_size = 0;
     data->rw = rw;
     data->is_handshake = false;
     data->tls_library = libraryp ? *libraryp : TLS_LIBRARY_UNKNOWN;
     data->connection_closed = false;
-    u32 buf_copy_size = clamp_probe_size((size_t)len, MAX_BUF_SIZE);
+    u32 buf_copy_size = clamp_probe_size(len, MAX_BUF_SIZE);
 
     bpf_get_current_comm(&data->comm, sizeof(data->comm));
 
-    if (bufp != 0)
-        ret = bpf_probe_read_user(&data->buf, buf_copy_size, (char *)*bufp);
-
-    bpf_map_delete_elem(&bufs, &tid);
-    bpf_map_delete_elem(&start_ns, &tid);
-    bpf_map_delete_elem(&transport_handles, &tid);
-    bpf_map_delete_elem(&tls_libraries, &tid);
+    ret = bpf_probe_read_user(&data->buf, buf_copy_size, (char *)*bufp);
+    clear_ssl_call_maps(&tid);
 
     if (!ret) {
         data->buf_filled = 1;
         data->buf_size = buf_copy_size;
-    } else {
-        data->buf_filled = 0;
-        data->buf_size = 0;
     }
 
-    /* submit to ring buffer */
     bpf_ringbuf_submit(data, 0);
     return 0;
+}
+
+static int SSL_exit(struct pt_regs *ctx, int rw) {
+    int len = PT_REGS_RC(ctx);
+    return emit_ssl_exit(rw, len > 0 ? (size_t)len : 0);
 }
 
 SEC("uretprobe/SSL_read")
@@ -559,94 +555,6 @@ int BPF_UPROBE(probe_boringssl_SSL_read_ex_enter, void *ssl, void *buf,
     return SSL_ex_enter(ssl, buf, readbytes, TLS_LIBRARY_BORINGSSL);
 }
 
-static int ex_SSL_exit(struct pt_regs *ctx, int rw, int len) {
-    int ret = 0;
-    u64 pid_tgid = bpf_get_current_pid_tgid();
-    u32 pid = pid_tgid >> 32;
-    u32 tid = (u32)pid_tgid;
-    u32 uid = bpf_get_current_uid_gid();
-    u64 ts = bpf_ktime_get_ns();
-
-    if (!trace_allowed(uid, pid)) {
-        return 0;
-    }
-
-    /* store arg info for later lookup */
-    u64 *bufp = bpf_map_lookup_elem(&bufs, &tid);
-    if (bufp == 0)
-        return 0;
-
-    u64 *tsp = bpf_map_lookup_elem(&start_ns, &tid);
-    if (!tsp)
-        return 0;
-    u64 delta_ns = ts - *tsp;
-
-    u64 *handlep = bpf_map_lookup_elem(&transport_handles, &tid);
-    u8 *libraryp = bpf_map_lookup_elem(&tls_libraries, &tid);
-
-    if (len <= 0) { // no data
-        bpf_map_delete_elem(&bufs, &tid);
-        bpf_map_delete_elem(&start_ns, &tid);
-        bpf_map_delete_elem(&transport_handles, &tid);
-        bpf_map_delete_elem(&tls_libraries, &tid);
-        return 0;
-    }
-
-    /* reserve space in ring buffer */
-    struct probe_SSL_data_t *data = reserve_event();
-    if (!data) {
-        bpf_map_delete_elem(&bufs, &tid);
-        bpf_map_delete_elem(&start_ns, &tid);
-        bpf_map_delete_elem(&transport_handles, &tid);
-        bpf_map_delete_elem(&tls_libraries, &tid);
-        return 0;
-    }
-
-    data->timestamp_ns = ts;
-    data->delta_ns = delta_ns;
-    data->transport_handle = handlep ? *handlep : 0;
-    data->process_start_ns = current_process_start_ns();
-    data->pid = pid;
-    data->tid = tid;
-    data->uid = uid;
-    data->len = (u32)len;
-    data->buf_filled = 0;
-    data->buf_size = 0;
-    data->rw = rw;
-    data->is_handshake = false;
-    data->tls_library = libraryp ? *libraryp : TLS_LIBRARY_UNKNOWN;
-    data->connection_closed = false;
-    
-    /* Explicit bounds clamping to satisfy eBPF verifier
-     * Use bitmask first to ensure value range, then clamp to actual max */
-    u32 buf_copy_size = (u32)len & 0xFFFFF;  /* Mask to 20 bits (1MB-1) */
-    if (buf_copy_size > MAX_BUF_SIZE)
-        buf_copy_size = MAX_BUF_SIZE;
-
-    bpf_get_current_comm(&data->comm, sizeof(data->comm));
-
-    if (bufp != 0)
-        ret = bpf_probe_read_user(&data->buf, buf_copy_size, (char *)*bufp);
-
-    bpf_map_delete_elem(&bufs, &tid);
-    bpf_map_delete_elem(&start_ns, &tid);
-    bpf_map_delete_elem(&transport_handles, &tid);
-    bpf_map_delete_elem(&tls_libraries, &tid);
-
-    if (!ret) {
-        data->buf_filled = 1;
-        data->buf_size = buf_copy_size;
-    } else {
-        data->buf_filled = 0;
-        data->buf_size = 0;
-    }
-
-    /* submit to ring buffer */
-    bpf_ringbuf_submit(data, 0);
-    
-    return 0;
-}
-
 SEC("uretprobe/SSL_write_ex")
 int BPF_URETPROBE(probe_SSL_write_ex_exit)
 {
@@ -660,9 +568,9 @@ int BPF_URETPROBE(probe_SSL_write_ex_exit)
     bpf_map_delete_elem(&readbytes_ptrs, &tid);
 
     int ret = PT_REGS_RC(ctx);
-    int len = (ret == 1) ? written : 0;
+    size_t len = (ret == 1) ? written : 0;
 
-    return ex_SSL_exit(ctx, 1, len);
+    return emit_ssl_exit(1, len);
 }
 
 SEC("uretprobe/SSL_read_ex")
@@ -678,9 +586,9 @@ int BPF_URETPROBE(probe_SSL_read_ex_exit)
     bpf_map_delete_elem(&readbytes_ptrs, &tid);
 
     int ret = PT_REGS_RC(ctx);
-    int len = (ret == 1) ? written : 0;
+    size_t len = (ret == 1) ? written : 0;
 
-    return ex_SSL_exit(ctx, 0, len);
+    return emit_ssl_exit(0, len);
 }
 
 static __always_inline int SSL_do_handshake_enter(void *ssl, u8 tls_library)
