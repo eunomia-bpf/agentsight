@@ -767,14 +767,16 @@ impl HTTPParser {
                 .http2
                 .get(&connection.id)
                 .is_some_and(|state| state.should_fallback_to_http1(&event, &data_bytes))
-            && let Some(tentative) = self.http2.remove(&connection.id)
         {
-            let h1 = self.http1.entry(connection.id.clone()).or_default();
-            h1.request_buffer.extend_from_slice(&tentative.request_remainder);
-            h1.request_metadata
-                .fragments
-                .extend(tentative.request_metadata.fragments);
-            h2_active = false;
+            if let Some(tentative) = self.http2.remove(&connection.id) {
+                let h1 = self.http1.entry(connection.id.clone()).or_default();
+                h1.request_buffer
+                    .extend_from_slice(&tentative.request_remainder);
+                h1.request_metadata
+                    .fragments
+                    .extend(tentative.request_metadata.fragments);
+                h2_active = false;
+            }
         }
 
         let h1_blocks_h2 = self
