@@ -3,6 +3,7 @@
 
 use futures::stream::StreamExt;
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::pin::Pin;
 use std::sync::{
     Arc,
@@ -371,12 +372,9 @@ async fn wait_optional_cancel(cancel: &mut Option<oneshot::Receiver<()>>) {
     }
 }
 
-async fn wait_optional_shutdown(
-    listen_global_shutdown: bool,
-    shutdown_notified: Pin<&mut tokio::sync::futures::Notified<'_>>,
-) {
+async fn wait_optional_shutdown(listen_global_shutdown: bool) {
     if listen_global_shutdown {
-        shutdown_notified.await;
+        crate::shutdown::wait().await;
     } else {
         std::future::pending::<()>().await;
     }
@@ -400,11 +398,8 @@ pub(crate) async fn drive_windows_record_stream(
     print_shutdown_notice: bool,
 ) -> Result<WindowsRecordDiagnostics, RunnerError> {
     let mut diagnostics = WindowsRecordDiagnostics::default();
-    let shutdown = crate::shutdown_notify();
-    let mut shutdown_notified = Box::pin(shutdown.notified());
-    shutdown_notified.as_mut().enable();
 
-    let mut stop_triggered = listen_global_shutdown && crate::shutdown_requested();
+    let mut stop_triggered = listen_global_shutdown && crate::shutdown::requested();
     if !stop_triggered {
         loop {
             tokio::select! {
@@ -424,7 +419,7 @@ pub(crate) async fn drive_windows_record_stream(
                     stop_triggered = true;
                     break;
                 }
-                _ = wait_optional_shutdown(listen_global_shutdown, shutdown_notified.as_mut()) => {
+                _ = wait_optional_shutdown(listen_global_shutdown) => {
                     stop_triggered = true;
                     break;
                 }
