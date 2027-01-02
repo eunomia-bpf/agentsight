@@ -85,6 +85,7 @@ pub(crate) fn print_session_summary(db_path: &str) {
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) async fn run_exec(
     binary_extractor: &BinaryExtractor,
     command: &[String],

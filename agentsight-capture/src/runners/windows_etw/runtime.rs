@@ -9,7 +9,7 @@ use super::file_io::{
 use super::network::{
     EtwNetworkProvider, TCPIP_PROVIDER_GUID, UDPIP_PROVIDER_GUID, should_capture_in_callback,
 };
-use super::payload::event_pointer_size;
+use super::payload::{event_pointer_size, should_capture_process_in_callback};
 use crate::runners::bounded_map::BoundedOrderMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,14 +34,50 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
 const MAX_CALLBACK_FILE_IRPS: usize = 8_192;
 
 const INVALID_PROCESSTRACE_HANDLE_VALUE: u64 = u64::MAX;
+const ETW_CONSUMER_ENTER_TIMEOUT: Duration = Duration::from_secs(2);
 const ETW_STARTUP_PROBE: Duration = Duration::from_millis(100);
 const ETW_CONSUMER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const NATIVE_LOSS_QUERY_INTERVAL: Duration = Duration::from_secs(1);
 const SESSION_NAME: &str = "AgentSight Windows Process Capture";
+const RECORD_SESSION_NAME: &str = "AgentSight Windows Record Capture";
 const PROCESS_PROVIDER_GUID: windows_sys::core::GUID =
     windows_sys::core::GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
 const AGENTSIGHT_ETW_CONTROL_GUID: windows_sys::core::GUID =
     windows_sys::core::GUID::from_u128(0x58544ab7_41b7_4aa0_9143_19abf65f7e41);
+const AGENTSIGHT_ETW_RECORD_CONTROL_GUID: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0x7c91e3a4_2d8f_4b51_a6e2_40c9b7f183d2);
+
+/// Identifies the ETW session slot owned by a capture instance so `top` and
+/// `record` can run concurrently without colliding on the same session name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WindowsEtwSessionKind {
+    #[default]
+    Live,
+    Record,
+}
+
+impl WindowsEtwSessionKind {
+    /// Returns the Windows ETW session name for this capture mode.
+    pub fn session_name(self) -> &'static str {
+        match self {
+            Self::Live => SESSION_NAME,
+            Self::Record => RECORD_SESSION_NAME,
+        }
+    }
+
+    pub(super) fn control_guid(self) -> windows_sys::core::GUID {
+        match self {
+            Self::Live => AGENTSIGHT_ETW_CONTROL_GUID,
+            Self::Record => AGENTSIGHT_ETW_RECORD_CONTROL_GUID,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupSignal {
+    CallbackActive,
+    ConsumerExited(WIN32_ERROR),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EtwProviderKind {
@@ -98,6 +134,8 @@ struct EtwCallbackState {
     network_sender: Option<mpsc::Sender<RawEtwEvent>>,
     file_sender: Option<mpsc::Sender<RawEtwEvent>>,
     active_file_irps: Mutex<CallbackFileIrpFilter>,
+    ready_notified: AtomicBool,
+    ready_tx: Mutex<Option<std::sync::mpsc::SyncSender<StartupSignal>>>,
     stopped: AtomicBool,
     sequence: AtomicU64,
     dropped_records: AtomicU64,
@@ -125,12 +163,15 @@ impl EtwCallbackState {
         sender: mpsc::Sender<RawEtwEvent>,
         network_sender: Option<mpsc::Sender<RawEtwEvent>>,
         file_sender: Option<mpsc::Sender<RawEtwEvent>>,
+        ready_tx: Option<std::sync::mpsc::SyncSender<StartupSignal>>,
     ) -> Self {
         Self {
             sender,
             network_sender,
             file_sender,
             active_file_irps: Mutex::new(CallbackFileIrpFilter::new(MAX_CALLBACK_FILE_IRPS)),
+            ready_notified: AtomicBool::new(false),
+            ready_tx: Mutex::new(ready_tx),
             stopped: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
             dropped_records: AtomicU64::new(0),
@@ -138,6 +179,23 @@ impl EtwCallbackState {
             file_dropped_records: AtomicU64::new(0),
             callback_errors: AtomicU64::new(0),
             stop_errors: AtomicU64::new(0),
+        }
+    }
+
+    fn notify_callback_active(&self) {
+        if !self.ready_notified.load(Ordering::Relaxed)
+            && !self.ready_notified.swap(true, Ordering::AcqRel)
+            && let Ok(mut guard) = self.ready_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.try_send(StartupSignal::CallbackActive);
+        }
+    }
+
+    fn clear_ready_signal(&self) {
+        self.ready_notified.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.ready_tx.lock() {
+            *guard = None;
         }
     }
 
@@ -219,6 +277,7 @@ pub(super) struct EtwRuntime {
     properties: Box<EtwPropertiesBuffer>,
     trace_handle: PROCESSTRACE_HANDLE,
     consumer_thread: Option<std::thread::JoinHandle<()>>,
+    stop_thread: Option<std::thread::JoinHandle<(WIN32_ERROR, u64, u64, u64)>>,
     consumer_status: mpsc::UnboundedReceiver<WIN32_ERROR>,
     consumer_exit_status: Option<WIN32_ERROR>,
     native_events_lost: u64,
@@ -237,23 +296,32 @@ unsafe impl Send for EtwRuntime {}
 
 impl EtwRuntime {
     pub(super) fn start(
+        session_kind: WindowsEtwSessionKind,
         sender: mpsc::Sender<RawEtwEvent>,
         network_sender: Option<mpsc::Sender<RawEtwEvent>>,
         file_sender: Option<mpsc::Sender<RawEtwEvent>>,
     ) -> Result<Self, RunnerError> {
         let include_network = network_sender.is_some();
         let include_file = file_sender.is_some();
-        let state = Arc::new(EtwCallbackState::new(sender, network_sender, file_sender));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (startup_probe_tx, startup_probe_rx) = std::sync::mpsc::sync_channel::<StartupSignal>(2);
+        let state = Arc::new(EtwCallbackState::new(
+            sender,
+            network_sender,
+            file_sender,
+            Some(startup_probe_tx.clone()),
+        ));
         // A non-SystemTraceControlGuid with SYSTEM_LOGGER_MODE can coexist with
         // the reserved NT Kernel Logger session.
-        let mut name_utf16: Vec<u16> = SESSION_NAME.encode_utf16().collect();
+        let session_name = session_kind.session_name();
+        let mut name_utf16: Vec<u16> = session_name.encode_utf16().collect();
         name_utf16.push(0);
 
         let mut buffer = Box::<EtwPropertiesBuffer>::default();
         buffer.properties.Wnode.BufferSize = size_of::<EtwPropertiesBuffer>() as u32;
         buffer.properties.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         buffer.properties.Wnode.ClientContext = 1;
-        buffer.properties.Wnode.Guid = AGENTSIGHT_ETW_CONTROL_GUID;
+        buffer.properties.Wnode.Guid = session_kind.control_guid();
         buffer.properties.BufferSize = 64;
         buffer.properties.MinimumBuffers = if include_file { 32 } else { 16 };
         buffer.properties.MaximumBuffers = if include_file { 128 } else { 64 };
@@ -280,18 +348,21 @@ impl EtwRuntime {
             )
         };
         if status == ERROR_ALREADY_EXISTS {
+            state.clear_ready_signal();
             return Err(format!(
-                "AgentSight ETW session {SESSION_NAME:?} already exists; refusing to stop another controller's session"
+                "AgentSight ETW session {session_name:?} already exists; refusing to stop another controller's session"
             )
             .into());
         }
         if status == ERROR_ACCESS_DENIED {
+            state.clear_ready_signal();
             return Err(
                 "Windows ETW process capture requires an elevated administrator process or membership in Performance Log Users"
                     .into(),
             );
         }
         if status != ERROR_SUCCESS {
+            state.clear_ready_signal();
             return Err(win32_error(
                 "StartTraceW (system trace capture requires an elevated terminal)",
                 status,
@@ -314,6 +385,7 @@ impl EtwRuntime {
         let trace_handle = unsafe { OpenTraceW(&mut logfile) };
         if is_invalid_trace_handle(trace_handle) {
             let error = unsafe { GetLastError() };
+            state.clear_ready_signal();
             unsafe { drop(Arc::from_raw(context as *mut EtwCallbackState)) };
             record_cleanup_status(
                 &state,
@@ -335,17 +407,17 @@ impl EtwRuntime {
             trace_handle,
             callback: context as usize,
         };
-        let (startup_probe_tx, startup_probe_rx) = std::sync::mpsc::sync_channel(1);
-        let (consumer_status_tx, consumer_status) = mpsc::unbounded_channel();
+        let (consumer_status_tx, mut consumer_status) = mpsc::unbounded_channel();
         let consumer_thread = std::thread::Builder::new()
             .name("agentsight-etw-consumer".to_string())
             .spawn(move || {
                 let handles = [consumer_context.trace_handle];
+                let _ = entered_tx.try_send(());
                 let status = unsafe {
                     ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null())
                 };
                 let _ = consumer_status_tx.send(status);
-                let _ = startup_probe_tx.send(status);
+                let _ = startup_probe_tx.try_send(StartupSignal::ConsumerExited(status));
                 if status != ERROR_SUCCESS
                     && status != ERROR_CANCELLED
                     && let Some(state) =
@@ -360,6 +432,7 @@ impl EtwRuntime {
                 };
             })
             .map_err(|e| {
+                state.clear_ready_signal();
                 let close_status = unsafe { CloseTrace(trace_handle) };
                 record_cleanup_status(
                     &state,
@@ -374,41 +447,63 @@ impl EtwRuntime {
                 );
                 RunnerError::from(format!("failed to start ETW consumer thread: {e}"))
             })?;
-        match startup_probe_rx.recv_timeout(ETW_STARTUP_PROBE) {
-            Ok(status) => {
-                record_cleanup_status(
+
+        match entered_rx.recv_timeout(ETW_CONSUMER_ENTER_TIMEOUT) {
+            Ok(()) => {}
+            Err(err) => {
+                state.clear_ready_signal();
+                cleanup_failed_startup(
                     &state,
-                    "CloseTrace after ProcessTrace startup failure",
-                    unsafe { CloseTrace(trace_handle) },
+                    &format!("consumer-thread entry failure ({err})"),
+                    trace_handle,
+                    consumer_thread,
+                    &mut buffer,
+                    &name_utf16,
                 );
-                record_consumer_join_status(
+                return Err(
+                    format!("ETW consumer thread did not enter ProcessTrace: {err}").into(),
+                );
+            }
+        }
+
+        match startup_probe_rx.recv_timeout(ETW_STARTUP_PROBE) {
+            Ok(StartupSignal::CallbackActive) => {
+                if let Ok(status) = consumer_status.try_recv() {
+                    cleanup_failed_startup(
+                        &state,
+                        "ProcessTrace exit immediately after callback",
+                        trace_handle,
+                        consumer_thread,
+                        &mut buffer,
+                        &name_utf16,
+                    );
+                    return Err(win32_error("ProcessTrace startup", status));
+                }
+            }
+            Ok(StartupSignal::ConsumerExited(status)) => {
+                state.clear_ready_signal();
+                cleanup_failed_startup(
                     &state,
                     "ProcessTrace startup failure",
+                    trace_handle,
                     consumer_thread,
-                );
-                record_cleanup_status(
-                    &state,
-                    "stop session after ProcessTrace startup failure",
-                    stop_session(&mut buffer, &name_utf16),
+                    &mut buffer,
+                    &name_utf16,
                 );
                 return Err(win32_error("ProcessTrace startup", status));
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                state.clear_ready_signal();
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                record_cleanup_status(
-                    &state,
-                    "CloseTrace after consumer readiness channel closed",
-                    unsafe { CloseTrace(trace_handle) },
-                );
-                record_consumer_join_status(
+                state.clear_ready_signal();
+                cleanup_failed_startup(
                     &state,
                     "consumer readiness channel closed",
+                    trace_handle,
                     consumer_thread,
-                );
-                record_cleanup_status(
-                    &state,
-                    "stop session after consumer readiness channel closed",
-                    stop_session(&mut buffer, &name_utf16),
+                    &mut buffer,
+                    &name_utf16,
                 );
                 return Err("ETW consumer exited before ProcessTrace reported readiness".into());
             }
@@ -420,6 +515,7 @@ impl EtwRuntime {
             properties: buffer,
             trace_handle,
             consumer_thread: Some(consumer_thread),
+            stop_thread: None,
             consumer_status,
             consumer_exit_status: None,
             native_events_lost: 0,
@@ -433,7 +529,78 @@ impl EtwRuntime {
         })
     }
 
+    pub(super) fn request_stop(&mut self) {
+        if self.stopped || self.cleanup_started {
+            return;
+        }
+        self.cleanup_started = true;
+        let session_name = self.session_name.clone();
+        match std::thread::Builder::new()
+            .name("agentsight-etw-stop".to_string())
+            .spawn(move || {
+                let mut properties = stop_properties_for_name(&session_name);
+                let stop_status = stop_session(&mut properties, &session_name);
+                (
+                    stop_status,
+                    u64::from(properties.properties.EventsLost),
+                    u64::from(properties.properties.LogBuffersLost),
+                    u64::from(properties.properties.RealTimeBuffersLost),
+                )
+            }) {
+            Ok(handle) => {
+                self.stop_thread = Some(handle);
+            }
+            Err(err) => {
+                log::warn!("failed to spawn ETW stop thread: {err}; stopping synchronously");
+                let stop_status = stop_session(&mut self.properties, &self.session_name);
+                self.record_stop_result(
+                    stop_status,
+                    u64::from(self.properties.properties.EventsLost),
+                    u64::from(self.properties.properties.LogBuffersLost),
+                    u64::from(self.properties.properties.RealTimeBuffersLost),
+                );
+            }
+        }
+    }
+
+    fn record_stop_result(
+        &mut self,
+        stop_status: WIN32_ERROR,
+        events_lost: u64,
+        log_buffers_lost: u64,
+        realtime_buffers_lost: u64,
+    ) {
+        if stop_status == ERROR_SUCCESS {
+            self.native_events_lost = events_lost;
+            self.native_log_buffers_lost = log_buffers_lost;
+            self.native_realtime_buffers_lost = realtime_buffers_lost;
+        } else if stop_status != ERROR_CANCELLED {
+            self.state.stop_errors.fetch_add(1, Ordering::Relaxed);
+            let display_len = self.session_name.len().saturating_sub(1);
+            log::warn!(
+                "failed to stop Windows ETW session {:?}: {} (0x{stop_status:08X})",
+                String::from_utf16_lossy(&self.session_name[..display_len]),
+                stop_status
+            );
+        }
+    }
+
     pub(super) fn stop(&mut self) -> Option<WIN32_ERROR> {
+        if let Some(stop_thread) = self.stop_thread.take() {
+            match stop_thread.join() {
+                Ok((stop_status, events_lost, log_buffers_lost, realtime_buffers_lost)) => {
+                    self.record_stop_result(
+                        stop_status,
+                        events_lost,
+                        log_buffers_lost,
+                        realtime_buffers_lost,
+                    );
+                }
+                Err(_) => {
+                    self.state.stop_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
         if self.stopped {
             if self.consumer_exit_status.is_none()
                 && let Ok(status) = self.consumer_status.try_recv()
@@ -445,16 +612,12 @@ impl EtwRuntime {
         if !self.cleanup_started {
             self.cleanup_started = true;
             let stop_status = stop_session(&mut self.properties, &self.session_name);
-            if stop_status == ERROR_SUCCESS {
-                self.capture_native_losses();
-            } else if stop_status != ERROR_CANCELLED {
-                self.state.stop_errors.fetch_add(1, Ordering::Relaxed);
-                log::warn!(
-                    "failed to stop Windows ETW session {:?}: {} (0x{stop_status:08X})",
-                    String::from_utf16_lossy(&self.session_name[..self.session_name.len() - 1]),
-                    stop_status
-                );
-            }
+            self.record_stop_result(
+                stop_status,
+                u64::from(self.properties.properties.EventsLost),
+                u64::from(self.properties.properties.LogBuffersLost),
+                u64::from(self.properties.properties.RealTimeBuffersLost),
+            );
         }
 
         // A successfully stopped real-time session should wake ProcessTrace.
@@ -515,7 +678,10 @@ impl EtwRuntime {
     }
 
     pub(super) fn loss_snapshot(&mut self) -> EtwLossSnapshot {
-        if !self.stopped && self.last_native_loss_query.elapsed() >= NATIVE_LOSS_QUERY_INTERVAL {
+        if !self.stopped
+            && !self.cleanup_started
+            && self.last_native_loss_query.elapsed() >= NATIVE_LOSS_QUERY_INTERVAL
+        {
             self.last_native_loss_query = Instant::now();
             let status = unsafe {
                 ControlTraceW(
@@ -562,6 +728,9 @@ impl EtwRuntime {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Option<WIN32_ERROR>> {
+        if let Some(status) = self.consumer_exit_status {
+            return Poll::Ready(Some(status));
+        }
         match self.consumer_status.poll_recv(cx) {
             Poll::Ready(Some(status)) => {
                 self.consumer_exit_status = Some(status);
@@ -570,12 +739,58 @@ impl EtwRuntime {
             other => other,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn dummy_for_test(
+        sender: mpsc::Sender<RawEtwEvent>,
+        network_sender: Option<mpsc::Sender<RawEtwEvent>>,
+        file_sender: Option<mpsc::Sender<RawEtwEvent>>,
+        consumer_status: mpsc::UnboundedReceiver<WIN32_ERROR>,
+    ) -> Self {
+        Self {
+            state: Arc::new(EtwCallbackState::new(
+                sender,
+                network_sender,
+                file_sender,
+                None,
+            )),
+            session_name: "AgentSight Test\0".encode_utf16().collect(),
+            properties: Box::<EtwPropertiesBuffer>::default(),
+            trace_handle: PROCESSTRACE_HANDLE { Value: 0 },
+            consumer_thread: None,
+            stop_thread: None,
+            consumer_status,
+            consumer_exit_status: None,
+            native_events_lost: 0,
+            native_log_buffers_lost: 0,
+            native_realtime_buffers_lost: 0,
+            native_query_errors: 0,
+            last_native_loss_query: Instant::now(),
+            cleanup_started: true,
+            trace_closed: true,
+            stopped: false,
+        }
+    }
 }
 
 impl Drop for EtwRuntime {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn stop_properties_for_name(name_utf16: &[u16]) -> Box<EtwPropertiesBuffer> {
+    let mut buffer = Box::<EtwPropertiesBuffer>::default();
+    buffer.properties.Wnode.BufferSize = size_of::<EtwPropertiesBuffer>() as u32;
+    buffer.properties.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
+    let copy_len = name_utf16.len().min(buffer.logger_name.len());
+    buffer.logger_name[..copy_len].copy_from_slice(&name_utf16[..copy_len]);
+    if copy_len == buffer.logger_name.len()
+        && let Some(last) = buffer.logger_name.last_mut()
+    {
+        *last = 0;
+    }
+    buffer
 }
 
 fn stop_session(buffer: &mut EtwPropertiesBuffer, name: &[u16]) -> WIN32_ERROR {
@@ -587,6 +802,27 @@ fn stop_session(buffer: &mut EtwPropertiesBuffer, name: &[u16]) -> WIN32_ERROR {
             EVENT_TRACE_CONTROL_STOP,
         )
     }
+}
+
+fn cleanup_failed_startup(
+    state: &EtwCallbackState,
+    reason: &str,
+    trace_handle: PROCESSTRACE_HANDLE,
+    consumer_thread: std::thread::JoinHandle<()>,
+    buffer: &mut EtwPropertiesBuffer,
+    session_name: &[u16],
+) {
+    record_cleanup_status(
+        state,
+        &format!("CloseTrace after {reason}"),
+        unsafe { CloseTrace(trace_handle) },
+    );
+    record_consumer_join_status(state, reason, consumer_thread);
+    record_cleanup_status(
+        state,
+        &format!("stop session after {reason}"),
+        stop_session(buffer, session_name),
+    );
 }
 
 fn record_cleanup_status(state: &EtwCallbackState, operation: &str, status: WIN32_ERROR) {
@@ -626,7 +862,10 @@ unsafe extern "system" fn etw_event_record_callback(record: *mut EVENT_RECORD) {
         if state.stopped.load(Ordering::Relaxed) {
             return;
         }
-        let provider = if guids_equal(&record.EventHeader.ProviderId, &PROCESS_PROVIDER_GUID) {
+        state.notify_callback_active();
+        let provider = if guids_equal(&record.EventHeader.ProviderId, &PROCESS_PROVIDER_GUID)
+            && should_capture_process_in_callback(record.EventHeader.EventDescriptor.Opcode)
+        {
             EtwProviderKind::Process
         } else if state.network_sender.is_some()
             && guids_equal(&record.EventHeader.ProviderId, &TCPIP_PROVIDER_GUID)
@@ -783,7 +1022,7 @@ mod tests {
     #[tokio::test]
     async fn bounded_queue_loss_is_explicit() {
         let (sender, mut receiver) = mpsc::channel(1);
-        let state = EtwCallbackState::new(sender, None, None);
+        let state = EtwCallbackState::new(sender, None, None, None);
         let event = RawEtwEvent {
             provider: EtwProviderKind::Process,
             sequence: 0,
@@ -809,7 +1048,7 @@ mod tests {
         let (proc_tx, mut proc_rx) = mpsc::channel(2);
         let (net_tx, mut net_rx) = mpsc::channel(1);
         let (file_tx, mut file_rx) = mpsc::channel(1);
-        let state = EtwCallbackState::new(proc_tx, Some(net_tx), Some(file_tx));
+        let state = EtwCallbackState::new(proc_tx, Some(net_tx), Some(file_tx), None);
         let proc_event = RawEtwEvent {
             provider: EtwProviderKind::Process,
             sequence: 0,
@@ -938,7 +1177,7 @@ mod tests {
     async fn callback_drops_reads_before_file_queue_and_retains_exact_writes_and_op_ends() {
         let (proc_tx, _proc_rx) = mpsc::channel(2);
         let (file_tx, mut file_rx) = mpsc::channel(8);
-        let state = Arc::new(EtwCallbackState::new(proc_tx, None, Some(file_tx)));
+        let state = Arc::new(EtwCallbackState::new(proc_tx, None, Some(file_tx), None));
 
         let write_irps = [0xA101_u64, 0xA102, 0xA103];
         let mut write_idx = 0usize;
@@ -999,7 +1238,7 @@ mod tests {
     async fn callback_file_queue_drop_counter_tracks_write_overflow_without_leaking_op_end() {
         let (proc_tx, _proc_rx) = mpsc::channel(2);
         let (file_tx, mut file_rx) = mpsc::channel(2);
-        let state = Arc::new(EtwCallbackState::new(proc_tx, None, Some(file_tx)));
+        let state = Arc::new(EtwCallbackState::new(proc_tx, None, Some(file_tx), None));
 
         for irp_ptr in [0xB101_u64, 0xB102, 0xB103] {
             let mut payload = build_rw_v3_payload(8, 0, irp_ptr, 0x6000, 0, 1, 128, 0);
@@ -1027,5 +1266,48 @@ mod tests {
             ));
         }
         assert_eq!(retained_irps, vec![Some(0xB101), Some(0xB102)]);
+    }
+
+    #[test]
+    fn session_kinds_have_distinct_names_and_guids() {
+        assert_ne!(
+            WindowsEtwSessionKind::Live.session_name(),
+            WindowsEtwSessionKind::Record.session_name()
+        );
+        assert!(!guids_equal(
+            &WindowsEtwSessionKind::Live.control_guid(),
+            &WindowsEtwSessionKind::Record.control_guid(),
+        ));
+    }
+
+    #[tokio::test]
+    async fn notify_callback_active_signals_once_without_blocking() {
+        let (sender, _receiver) = mpsc::channel(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(2);
+        let state = EtwCallbackState::new(sender, None, None, Some(ready_tx));
+        state.notify_callback_active();
+        state.notify_callback_active();
+        assert_eq!(ready_rx.try_recv(), Ok(StartupSignal::CallbackActive));
+        assert!(ready_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stop_properties_for_name_sets_offsets_and_bounds_long_names() {
+        let short_name: Vec<u16> = "AgentSight Test\0".encode_utf16().collect();
+        let short_props = stop_properties_for_name(&short_name);
+        assert_eq!(
+            short_props.properties.Wnode.BufferSize,
+            size_of::<EtwPropertiesBuffer>() as u32
+        );
+        assert_eq!(
+            short_props.properties.LoggerNameOffset,
+            size_of::<EVENT_TRACE_PROPERTIES>() as u32
+        );
+        assert_eq!(&short_props.logger_name[..short_name.len()], &short_name[..]);
+
+        let oversized_name = vec![b'A' as u16; 200];
+        let oversized_props = stop_properties_for_name(&oversized_name);
+        assert_eq!(oversized_props.logger_name.last(), Some(&0));
+        assert_eq!(oversized_props.logger_name[0], b'A' as u16);
     }
 }

@@ -25,6 +25,7 @@ use payload::{
     parse_process_end, parse_process_start, parse_process_terminate,
 };
 use runtime::{EtwLossSnapshot, EtwProviderKind, EtwRuntime, RawEtwEvent, win32_error};
+pub use runtime::WindowsEtwSessionKind;
 use tracker::{IngestOutcome, PidAttribution, ProcessTracker};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, GetLastError, WIN32_ERROR,
@@ -53,11 +54,13 @@ const MAX_UDP_THROTTLE_KEYS: usize = 2_048;
 const MAX_PROVISIONAL_TERMINATES: usize = 4_096;
 const MISSING_CONSUMER_STATUS: WIN32_ERROR = u32::MAX;
 const STOP_SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const ETW_STOP_DRAIN_DEADLINE: Duration = Duration::from_secs(4);
 
 /// Captures process lifecycle events (and optionally file activity and TCP/UDP
 /// network events) for a running root process and its descendants.
 pub struct WindowsEtwProcessRunner {
     root_pid: u32,
+    session_kind: WindowsEtwSessionKind,
     queue_capacity: usize,
     network_queue_capacity: usize,
     file_queue_capacity: usize,
@@ -72,6 +75,7 @@ impl WindowsEtwProcessRunner {
     pub fn new(root_pid: u32) -> Self {
         Self {
             root_pid,
+            session_kind: WindowsEtwSessionKind::Live,
             queue_capacity: DEFAULT_ETW_QUEUE_CAPACITY,
             network_queue_capacity: DEFAULT_ETW_NETWORK_QUEUE_CAPACITY,
             file_queue_capacity: DEFAULT_ETW_FILE_QUEUE_CAPACITY,
@@ -81,6 +85,11 @@ impl WindowsEtwProcessRunner {
             stop_signal: None,
             analyzers: Vec::new(),
         }
+    }
+
+    pub fn with_session_kind(mut self, session_kind: WindowsEtwSessionKind) -> Self {
+        self.session_kind = session_kind;
+        self
     }
 
     pub fn with_queue_capacity(mut self, queue_capacity: usize) -> Self {
@@ -141,7 +150,7 @@ impl Runner for WindowsEtwProcessRunner {
         } else {
             (None, None)
         };
-        let runtime = EtwRuntime::start(sender, network_sender, file_sender)?;
+        let runtime = EtwRuntime::start(self.session_kind, sender, network_sender, file_sender)?;
         let stream = WindowsEtwEventStream::new(
             receiver,
             network_receiver,
@@ -308,6 +317,8 @@ struct WindowsEtwEventStream {
     processor: EtwEventProcessor,
     stop_signal: Option<Arc<AtomicBool>>,
     stop_poll: Option<tokio::time::Interval>,
+    stop_in_progress: bool,
+    stop_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     runtime_stopped: bool,
     stop_requested: bool,
     consumer_exit_status: Option<WIN32_ERROR>,
@@ -481,6 +492,12 @@ impl EtwEventProcessor {
         loss: EtwLossSnapshot,
     ) -> ConvertOutcome {
         let phase = EtwProcessPhase::from_opcode(raw.opcode);
+        if phase == EtwProcessPhase::Defunct {
+            if !replay {
+                self.filtered_events += 1;
+            }
+            return ConvertOutcome::Ignored;
+        }
         if phase == EtwProcessPhase::Unknown {
             return ConvertOutcome::Event {
                 event: self.diagnostic(&raw, "unsupported_process_opcode", loss),
@@ -1117,6 +1134,8 @@ impl WindowsEtwEventStream {
             processor: EtwEventProcessor::new(root_pid, include_command_line),
             stop_signal,
             stop_poll,
+            stop_in_progress: false,
+            stop_deadline: None,
             runtime_stopped: false,
             stop_requested: false,
             consumer_exit_status: None,
@@ -1129,7 +1148,10 @@ impl WindowsEtwEventStream {
         if self.runtime_stopped {
             return;
         }
-        self.stop_requested = stop_requested;
+        self.stop_in_progress = false;
+        self.stop_deadline = None;
+        self.stop_poll = None;
+        self.stop_requested |= stop_requested;
         let stopped_status = self.runtime.stop();
         self.consumer_exit_status = reported_status.or(stopped_status);
         self.runtime_stopped = true;
@@ -1192,12 +1214,25 @@ impl futures::Stream for WindowsEtwEventStream {
         }
         loop {
             if !this.runtime_stopped
+                && !this.stop_in_progress
                 && this
                     .stop_signal
                     .as_ref()
                     .is_some_and(|stop_signal| stop_signal.load(Ordering::Acquire))
             {
-                this.begin_runtime_stop(true, None);
+                this.stop_requested = true;
+                this.stop_in_progress = true;
+                this.stop_poll = None;
+                this.stop_deadline = Some(Box::pin(tokio::time::sleep(ETW_STOP_DRAIN_DEADLINE)));
+                this.runtime.request_stop();
+                continue;
+            }
+            if !this.runtime_stopped
+                && this.stop_in_progress
+                && let Some(deadline) = &mut this.stop_deadline
+                && deadline.as_mut().poll(cx).is_ready()
+            {
+                this.begin_runtime_stop(this.stop_requested, None);
                 continue;
             }
             if let Some(event) = this.processor.ready_events.pop_front() {
@@ -1251,15 +1286,15 @@ impl futures::Stream for WindowsEtwEventStream {
             };
             match this.runtime.poll_consumer_status(cx) {
                 Poll::Ready(Some(status)) => {
-                    this.begin_runtime_stop(false, Some(status));
+                    this.begin_runtime_stop(this.stop_requested, Some(status));
                     continue;
                 }
                 Poll::Ready(None) => {
-                    this.begin_runtime_stop(false, None);
+                    this.begin_runtime_stop(this.stop_requested, None);
                     continue;
                 }
                 Poll::Pending if process_closed && network_closed && file_closed => {
-                    this.begin_runtime_stop(false, None);
+                    this.begin_runtime_stop(this.stop_requested, None);
                     continue;
                 }
                 Poll::Pending => return Poll::Pending,
@@ -1392,6 +1427,7 @@ mod tests {
     #[test]
     fn command_lines_and_network_capture_are_opt_in() {
         let default_runner = WindowsEtwProcessRunner::new(100);
+        assert_eq!(default_runner.session_kind, WindowsEtwSessionKind::Live);
         assert!(!default_runner.include_command_line);
         assert!(!default_runner.include_network);
         assert!(!default_runner.include_file_io);
@@ -1405,11 +1441,13 @@ mod tests {
         );
 
         let configured = WindowsEtwProcessRunner::new(100)
+            .with_session_kind(WindowsEtwSessionKind::Record)
             .with_command_line(true)
             .with_network(true)
             .with_network_queue_capacity(512)
             .with_file_io(true)
             .with_file_queue_capacity(1024);
+        assert_eq!(configured.session_kind, WindowsEtwSessionKind::Record);
         assert!(configured.include_command_line);
         assert!(configured.include_network);
         assert!(configured.include_file_io);
@@ -2514,5 +2552,127 @@ mod tests {
             .expect("expected 4th probe FILE_WRITE");
         assert_eq!(write4.data["path"], r"C:\repo\write_probe_4.txt");
         assert_eq!(write4.data["capture"]["file_queue_dropped_records"], 2);
+    }
+
+    #[test]
+    fn defunct_process_records_are_ignored_without_decode_error() {
+        let mut processor = EtwEventProcessor::new(100, false);
+        let loss = EtwLossSnapshot::default();
+        let defunct = RawEtwEvent {
+            provider: EtwProviderKind::Process,
+            sequence: 1,
+            timestamp: WINDOWS_EPOCH_DELTA_100NS + 1_000 * 10_000,
+            process_id: 4,
+            thread_id: 8,
+            event_id: 0,
+            version: 5,
+            opcode: super::payload::EVENT_TRACE_TYPE_DEFUNCT,
+            flags: EVENT_HEADER_FLAG_64_BIT_HEADER as u16,
+            user_data: vec![0_u8; 106],
+        };
+        processor.convert_process(defunct, loss);
+        assert!(processor.ready_events.is_empty());
+        assert_eq!(processor.filtered_events, 1);
+    }
+
+    #[tokio::test]
+    async fn stop_signal_drains_file_events_before_consumer_exits() {
+        use futures::Stream;
+
+        let (proc_tx, proc_rx) = mpsc::channel(8);
+        let (file_tx, file_rx) = mpsc::channel(8);
+        let (status_tx, status_rx) = mpsc::unbounded_channel();
+        let stop_signal = Arc::new(AtomicBool::new(false));
+
+        let runtime = EtwRuntime::dummy_for_test(
+            proc_tx.clone(),
+            None,
+            Some(file_tx.clone()),
+            status_rx,
+        );
+        let mut stream = WindowsEtwEventStream::new(
+            proc_rx,
+            None,
+            Some(file_rx),
+            runtime,
+            100,
+            false,
+            Some(Arc::clone(&stop_signal)),
+        );
+
+        async fn poll_once(stream: &mut WindowsEtwEventStream) -> Poll<Option<Event>> {
+            std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut *stream).poll_next(cx))).await
+        }
+        async fn next_event(stream: &mut WindowsEtwEventStream) -> Option<Event> {
+            std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+        }
+
+        // 1. Seed a descendant process so EXEC and FileIo attribution match the test fixture.
+        proc_tx
+            .send(raw_process_start(1, 1_000, 200, 100, 0x100, "agent.exe"))
+            .await
+            .unwrap();
+        let exec_event = next_event(&mut stream).await.unwrap();
+        assert_eq!(exec_event.data["event"], "EXEC");
+
+        // 2. Raise stop_signal: stream enters non-blocking drain without closing receivers yet.
+        stop_signal.store(true, Ordering::Release);
+        assert!(poll_once(&mut stream).await.is_pending());
+        assert!(stream.stop_in_progress);
+        assert!(stream.stop_requested);
+        assert!(stream.stop_deadline.is_some());
+        assert!(!stream.runtime_stopped);
+        assert!(!file_tx.is_closed());
+
+        // 3. Simulated shutdown flush events arriving after stop_signal still drain normally.
+        file_tx
+            .send(raw_file_event(
+                2,
+                1_010,
+                200,
+                fileio_opcode::CREATE,
+                3,
+                build_create_v3_payload(
+                    8,
+                    0x200,
+                    0x300,
+                    1,
+                    0,
+                    0x80,
+                    3,
+                    r"C:\repo\flush.txt",
+                ),
+            ))
+            .await
+            .unwrap();
+        file_tx
+            .send(raw_file_event(
+                3,
+                1_012,
+                0,
+                fileio_opcode::OP_END,
+                3,
+                build_op_end_payload(8, 0x200, 2, 0),
+            ))
+            .await
+            .unwrap();
+        let flushed_file = next_event(&mut stream).await.unwrap();
+        assert_eq!(flushed_file.source, "process");
+        assert_eq!(flushed_file.data["event"], "FILE_CREATE");
+        assert_eq!(flushed_file.data["path"], r"C:\repo\flush.txt");
+
+        // 4. Consumer exit triggers final stop and terminal diagnostic with stop_requested=true.
+        status_tx.send(0).unwrap();
+        drop(proc_tx);
+        drop(file_tx);
+        drop(status_tx);
+
+        let stopped_diag = next_event(&mut stream).await.unwrap();
+        assert_eq!(stopped_diag.source, "diagnostic");
+        assert_eq!(stopped_diag.data["event"], "ETW_CONSUMER_STOPPED");
+        assert_eq!(stopped_diag.data["reason"], "stop_requested");
+        assert_eq!(stopped_diag.data["status_code"], 0);
+        assert_eq!(stopped_diag.data["stop_requested"], true);
+        assert!(next_event(&mut stream).await.is_none());
     }
 }
